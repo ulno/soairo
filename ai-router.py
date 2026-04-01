@@ -46,6 +46,9 @@ LOCAL_MODEL = config.LOCAL_MODEL
 LOCAL_API_KEY = config.LOCAL_API_KEY
 LOCAL_SERVICE = config.LOCAL_SERVICE
 LMS_CACHE = config.LMS_CACHE
+LMS_CACHE_EXTRA = getattr(
+    config, "LMS_CACHE_EXTRA", [Path.home() / ".lmstudio" / "hub" / "models"]
+)
 AI_MODELS = config.AI_MODELS
 ROUTER_MODEL_NAME = getattr(config, "ROUTER_MODEL_NAME", "ai-router-model")
 
@@ -60,7 +63,7 @@ try:
 except Exception as e:
     print(f"⚠️ Failed to read VERSION file: {e}")
 
-ROUTER_CONFIG_DIR = Path.home() / ".local" / "ai-router"
+ROUTER_CONFIG_DIR = Path.home() / ".local" / "share" / "ai-router"
 ENV_PATH = ROUTER_CONFIG_DIR / "env.sh"
 STATUS_ICON_PATH = ROUTER_CONFIG_DIR / "status_icon"
 ZED_SETTINGS_PATH = Path.home() / ".config" / "zed" / "settings.json"
@@ -99,9 +102,31 @@ def run_cmd(cmd):
         print(f"⚠️ Failed to run command {cmd}: {e}")
 
 
+def _as_path_list(value):
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple, set)):
+        return [Path(v) for v in value]
+    return [Path(value)]
+
+
 def sync_models():
     """Replicates your ai-sync logic: flat symlinks with name cleaning."""
-    print(f"🔄 Syncing models from {LMS_CACHE}...")
+    sources = []
+    for p in _as_path_list(LMS_CACHE):
+        if p not in sources:
+            sources.append(p)
+    for p in _as_path_list(LMS_CACHE_EXTRA):
+        if p not in sources:
+            sources.append(p)
+
+    print("🔄 Syncing models from:")
+    for src in sources:
+        if src.is_dir():
+            print(f"  - {src}")
+        else:
+            print(f"  - {src} (missing)")
+
     AI_MODELS.mkdir(parents=True, exist_ok=True)
 
     # Remove old symlinks
@@ -110,15 +135,18 @@ def sync_models():
             link.unlink()
 
     # Find and link new ones
-    for gguf_path in LMS_CACHE.rglob("*.gguf"):
-        model_dir_name = gguf_path.parent.name
-        clean_name = model_dir_name.replace("-GGUF", "").replace("-gguf", "")
-        link_path = AI_MODELS / f"{clean_name}.gguf"
+    for source in sources:
+        if not source.is_dir():
+            continue
+        for gguf_path in source.rglob("*.gguf"):
+            model_dir_name = gguf_path.parent.name
+            clean_name = model_dir_name.replace("-GGUF", "").replace("-gguf", "")
+            link_path = AI_MODELS / f"{clean_name}.gguf"
 
-        try:
-            os.symlink(gguf_path, link_path)
-        except FileExistsError:
-            pass
+            try:
+                os.symlink(gguf_path, link_path)
+            except FileExistsError:
+                pass
 
     print(f"✅ Sync complete. Models available in {AI_MODELS}")
 

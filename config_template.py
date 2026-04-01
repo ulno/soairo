@@ -3,6 +3,7 @@
 # Configuration template for SOAIRO — Sovereign AI Router (pronounced "soh-eye-roh").
 # Copy this file to ~/.config/ai-router/config.py (the install script will do it for you)
 # and edit the values as needed for your environment.
+# Runtime sync files (env/status) are written to ~/.local/share/ai-router/.
 from pathlib import Path
 
 # --- Server ---
@@ -39,7 +40,11 @@ LOCAL_API_KEY = "local"
 LOCAL_SERVICE = "llama-local.service"
 
 # --- Paths ---
-# Path where LM‑Studio (or a similar tool) stores downloaded *.gguf model files.
+# Primary LM‑Studio cache (legacy location).
 LMS_CACHE = Path(f"{Path.home()}/.cache/lm-studio/models")
+# Additional model cache locations to scan (if they exist).
+LMS_CACHE_EXTRA = [
+    Path(f"{Path.home()}/.lmstudio/hub/models"),
+]
 # Destination for the flat symlink cache used by the local Llama server.
 AI_MODELS = Path(f"{Path.home()}/.local/share/ai-models")

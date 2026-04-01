@@ -41,6 +41,7 @@ For each incoming request:
 At startup, it also syncs all `*.gguf` models from:
 
 - source: `~/.cache/lm-studio/models`
+- source: `~/.lmstudio/hub/models` (if present)
 - destination: `~/.local/share/ai-models` (flat symlink layout)
 
 ---
@@ -57,8 +58,8 @@ On each accepted mode change it:
 
 - Starts/stops local `llama-local.service`
 - Updates Zed model token limits (if configured)
-- Writes shell exports to `~/.local/ai-router/env.sh`
-- Writes an emoji status icon to `~/.local/ai-router/status_icon`
+- Writes shell exports to `~/.local/share/ai-router/env.sh`
+- Writes an emoji status icon to `~/.local/share/ai-router/status_icon`
 - Sends a desktop notification via `notify-send`
 
 ### Mode values
@@ -159,7 +160,7 @@ Runtime config is loaded from:
 
 - `~/.config/ai-router/config.py`
 
-Runtime sync files (env/status) are stored under `~/.local/ai-router/`.
+Runtime sync files (env/status) are stored under `~/.local/share/ai-router/`.
 
 On first install, this file is created from `config_template.py`.
 On reinstall, existing config is **not overwritten**.
@@ -219,7 +220,7 @@ If Zed settings or model entry are missing, router logs info and continues.
 
 On mode changes, router writes:
 
-- `~/.local/ai-router/env.sh`
+- `~/.local/share/ai-router/env.sh`
 
 with exports:
 
@@ -230,14 +231,14 @@ with exports:
 You can source it in your shell startup:
 
 ```bash
-[ -f "$HOME/.local/ai-router/env.sh" ] && . "$HOME/.local/ai-router/env.sh"
+[ -f "$HOME/.local/share/ai-router/env.sh" ] && . "$HOME/.local/share/ai-router/env.sh"
 ```
 
 ## 3) Starship sync
 
 Router writes one emoji to:
 
-- `~/.local/ai-router/status_icon`
+- `~/.local/share/ai-router/status_icon`
 
 Values:
 - online: `🧠🌐`
@@ -247,8 +248,8 @@ Suggested Starship module:
 
 ```toml
 [custom.ai_router_mode]
-command = "cat ~/.local/ai-router/status_icon 2>/dev/null || true"
-when = "test -f ~/.local/ai-router/status_icon"
+command = "cat ~/.local/share/ai-router/status_icon 2>/dev/null || true"
+when = "test -f ~/.local/share/ai-router/status_icon"
 format = "[$output ](bold green)"
 ```
 
@@ -381,7 +382,7 @@ Installed under:
   Verify `~/.config/zed/settings.json` exists and includes OpenAI-compatible provider model `ai-router-model`.
 
 - **Shell vars not visible**  
-  Source `~/.local/ai-router/env.sh` from your shell rc file and restart shell.
+  Source `~/.local/share/ai-router/env.sh` from your shell rc file and restart shell.
 
 - **Service won’t start**  
   Check:

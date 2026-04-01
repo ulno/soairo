@@ -8,9 +8,9 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BIN_DIR="$HOME/.local/bin"
 SYSTEMD_DIR="$HOME/.config/systemd/user"
 CONFIG_DIR="$HOME/.config/ai-router"
-DATA_DIR="$HOME/.local/ai-router"
+DATA_DIR="$HOME/.local/share/ai-router"
 CONFIG_PATH="$CONFIG_DIR/config.py"
-LEGACY_CONFIG_PATH="$DATA_DIR/config.py"
+LEGACY_CONFIG_PATH="$HOME/.local/ai-router/config.py"
 ENV_PATH="$DATA_DIR/env.sh"
 STATUS_ICON_PATH="$DATA_DIR/status_icon"
 
@@ -144,8 +144,8 @@ print_next_steps_integrations() {
         log "  - Starship: add this custom module to your ~/.config/starship.toml:"
         cat <<'EOF'
 [custom.ai_router_mode]
-command = "cat ~/.local/ai-router/status_icon 2>/dev/null || true"
-when = "test -f ~/.local/ai-router/status_icon"
+command = "cat ~/.local/share/ai-router/status_icon 2>/dev/null || true"
+when = "test -f ~/.local/share/ai-router/status_icon"
 format = "[$output ](bold green)"
 EOF
         log "    and include custom.ai_router_mode in your format/order."
@@ -167,6 +167,13 @@ install_files() {
     else
         warn "Existing config found at $CONFIG_PATH; leaving it unchanged."
     fi
+
+    log
+    log "Model sync note:"
+    log "  - SOAIRO links *.gguf into ~/.local/share/ai-models on startup."
+    log "  - Default cache: ~/.cache/lm-studio/models"
+    log "  - Also check: ~/.lmstudio/hub/models (if present)"
+    log "  - Override with LMS_CACHE in ~/.config/ai-router/config.py"
 
     do_cp "$SCRIPT_DIR/ai-router.py" "$BIN_DIR/ai-router.py"
     do_chmod 755 "$BIN_DIR/ai-router.py"
@@ -195,8 +202,8 @@ EOF
 
     # Optional shell helper includes
     if [ "$WITH_ABC" -eq 1 ] || [ "$WITH_STARSHIP" -eq 1 ]; then
-        ensure_line_in_file '[ -f "$HOME/.local/ai-router/env.sh" ] && . "$HOME/.local/ai-router/env.sh"' "$HOME/.bashrc"
-        ensure_line_in_file '[ -f "$HOME/.local/ai-router/env.sh" ] && . "$HOME/.local/ai-router/env.sh"' "$HOME/.zshrc"
+        ensure_line_in_file '[ -f "$HOME/.local/share/ai-router/env.sh" ] && . "$HOME/.local/share/ai-router/env.sh"' "$HOME/.bashrc"
+        ensure_line_in_file '[ -f "$HOME/.local/share/ai-router/env.sh" ] && . "$HOME/.local/share/ai-router/env.sh"' "$HOME/.zshrc"
     fi
 
     run_cmd systemctl --user daemon-reload
