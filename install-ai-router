@@ -24,6 +24,7 @@ WITH_STARSHIP=0
 KEEP_CONFIG=1
 DRY_RUN=0
 RESTART_LOCAL=0
+SETUP_ABC_SHELL=0
 
 usage() {
     cat <<'EOF'
@@ -43,6 +44,7 @@ Options:
   --remove-config         (uninstall only) also remove ~/.config/ai-router/config.py
   --dry-run               Print actions without making changes
   --restart-local         Restart llama-local.service after install (if active)
+  --setup-abc-shell       Run setup-abc-shell interactively after install
   -h, --help              Show this help
 
 Examples:
@@ -169,6 +171,8 @@ install_files() {
     do_cp "$SCRIPT_DIR/ai-router.py" "$BIN_DIR/ai-router.py"
     do_chmod 755 "$BIN_DIR/ai-router.py"
     do_cp "$SCRIPT_DIR/VERSION" "$BIN_DIR/VERSION"
+    do_cp "$SCRIPT_DIR/setup-abc-shell" "$BIN_DIR/setup-abc-shell"
+    do_chmod 755 "$BIN_DIR/setup-abc-shell"
 
     do_cp "$SCRIPT_DIR/ai-router.service" "$SYSTEMD_DIR/$SERVICE_NAME"
     do_cp "$SCRIPT_DIR/llama-local.service" "$SYSTEMD_DIR/$LOCAL_SERVICE_NAME"
@@ -243,6 +247,21 @@ EOF
     ok "Installation completed."
     log "Router endpoint: http://localhost:8084/v1"
     print_next_steps_integrations
+
+    if [ "$SETUP_ABC_SHELL" -eq 1 ]; then
+        if [ "$DRY_RUN" -eq 1 ]; then
+            warn "Dry-run: would run $BIN_DIR/setup-abc-shell interactively."
+        else
+            if [ -x "$BIN_DIR/setup-abc-shell" ]; then
+                log
+                log "Launching interactive abc shell setup..."
+                "$BIN_DIR/setup-abc-shell"
+            else
+                warn "setup-abc-shell not found or not executable at $BIN_DIR/setup-abc-shell"
+                warn "Try reinstalling or run it manually after fixing permissions."
+            fi
+        fi
+    fi
 }
 
 uninstall_files() {
@@ -253,6 +272,7 @@ uninstall_files() {
     do_rm "$SYSTEMD_DIR/$SERVICE_NAME"
     do_rm "$SYSTEMD_DIR/$LOCAL_SERVICE_NAME"
     do_rm "$BIN_DIR/ai-router.py"
+    do_rm "$BIN_DIR/setup-abc-shell"
 
     # Remove generated runtime integration files
     do_rm "$ENV_PATH" "$STATUS_ICON_PATH"
@@ -295,6 +315,7 @@ while [ $# -gt 0 ]; do
         --remove-config) KEEP_CONFIG=0 ;;
         --dry-run) DRY_RUN=1 ;;
         --restart-local) RESTART_LOCAL=1 ;;
+        --setup-abc-shell) SETUP_ABC_SHELL=1 ;;
         -h|--help) usage; exit 0 ;;
         *)
             warn "Unknown argument: $1"
