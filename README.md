@@ -41,8 +41,11 @@ For each incoming request:
 At startup, it also syncs all `*.gguf` models from:
 
 - source: `~/.cache/lm-studio/models`
-- source: `~/.lmstudio/hub/models` (if present)
+- source: `~/.lmstudio/models` (LM Studio primary GGUF location on some installs)
+- source: `~/.lmstudio/hub/models` (metadata-only on some installs; no GGUF files)
 - destination: `~/.local/share/ai-models` (flat symlink layout)
+
+If no `*.gguf` files are found, the sync log will explicitly report that nothing was linked.
 
 ---
 

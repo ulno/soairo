@@ -47,7 +47,12 @@ LOCAL_API_KEY = config.LOCAL_API_KEY
 LOCAL_SERVICE = config.LOCAL_SERVICE
 LMS_CACHE = config.LMS_CACHE
 LMS_CACHE_EXTRA = getattr(
-    config, "LMS_CACHE_EXTRA", [Path.home() / ".lmstudio" / "hub" / "models"]
+    config,
+    "LMS_CACHE_EXTRA",
+    [
+        Path.home() / ".lmstudio" / "models",
+        Path.home() / ".lmstudio" / "hub" / "models",
+    ],
 )
 AI_MODELS = config.AI_MODELS
 ROUTER_MODEL_NAME = getattr(config, "ROUTER_MODEL_NAME", "ai-router-model")
@@ -135,20 +140,26 @@ def sync_models():
             link.unlink()
 
     # Find and link new ones
+    found = 0
+    linked = 0
     for source in sources:
         if not source.is_dir():
             continue
         for gguf_path in source.rglob("*.gguf"):
+            found += 1
             model_dir_name = gguf_path.parent.name
             clean_name = model_dir_name.replace("-GGUF", "").replace("-gguf", "")
             link_path = AI_MODELS / f"{clean_name}.gguf"
 
             try:
                 os.symlink(gguf_path, link_path)
+                linked += 1
             except FileExistsError:
                 pass
 
-    print(f"✅ Sync complete. Models available in {AI_MODELS}")
+    if found == 0:
+        print("⚠️ No .gguf models found in any configured source.")
+    print(f"✅ Sync complete. Linked {linked} model(s) into {AI_MODELS}")
 
 
 def notify_mode_switch(mode, is_startup):

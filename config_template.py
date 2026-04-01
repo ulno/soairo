@@ -45,6 +45,7 @@ LMS_CACHE = Path(f"{Path.home()}/.cache/lm-studio/models")
 # Additional model cache locations to scan (if they exist).
 LMS_CACHE_EXTRA = [
     Path(f"{Path.home()}/.lmstudio/hub/models"),
+    Path(f"{Path.home()}/.lmstudio/models"),
 ]
 # Destination for the flat symlink cache used by the local Llama server.
 AI_MODELS = Path(f"{Path.home()}/.local/share/ai-models")
