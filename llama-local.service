@@ -1,0 +1,33 @@
+[Unit]
+Description=Local Llama.cpp (OOM Protected)
+After=network.target
+
+[Service]
+Type=simple
+# Standard Resource Controls
+MemoryMax=80%
+MemoryHigh=75%
+
+# systemd-oomd protectio
+ManagedOOMPreference=omit
+
+# Kernel OOM protection (-1000 is the "never kill" maximum score adjust)
+OOMScoreAdjust=-1000
+
+# Inference Command
+# Using llama-server instead of cli so your tools (abc, Zed) can connect via API
+ExecStart=/usr/bin/llama-server \
+    --models-dir %h/.local/share/ai-models \
+    --port 8083 \
+    --n-gpu-layers 99 \
+    --ctx-size 131072 \
+    --parallel 4 \
+    --sleep-idle-seconds 900 \
+    --models-max 2
+
+Restart=on-failure
+# Give it some time to clear memory on restart
+RestartSec=10s
+
+[Install]
+WantedBy=default.target

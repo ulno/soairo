@@ -1,0 +1,50 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Editor/OS
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+
+# Logs / runtime artifacts
+*.log
+nohup.out
+
+# Local project runtime data (generated outside repo in normal usage)
+.local/
+.config/
+
+# Never commit local runtime config with secrets
+config.py
+**/config.py
+
+# Optional local copies / scratch files
+*.bak
+*.tmp
+*~
+
+# Keep tracked templates/docs/scripts in repo
+!config_template.py
+!README.md
+!install-ai-router
+!ai-router.py
+!ai-router-test.py
+!ai-router.service
+!llama-local.service
+!LICENSE
+!CONTRIBUTING.md
+!TODO.md
