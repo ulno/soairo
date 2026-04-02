@@ -45,15 +45,14 @@ LOCAL_URL = config.LOCAL_URL
 LOCAL_MODEL = config.LOCAL_MODEL
 LOCAL_API_KEY = config.LOCAL_API_KEY
 LOCAL_SERVICE = config.LOCAL_SERVICE
-LMS_CACHE = config.LMS_CACHE
-LMS_CACHE_EXTRA = getattr(
-    config,
-    "LMS_CACHE_EXTRA",
-    [
-        Path.home() / ".lmstudio" / "models",
-        Path.home() / ".lmstudio" / "hub" / "models",
-    ],
-)
+LMS_CACHE = getattr(config, "LMS_CACHE", None)
+LMS_CACHE_EXTRA = getattr(config, "LMS_CACHE_EXTRA", [])
+DEFAULT_MODEL_SOURCES = [
+    Path.home() / ".cache" / "lm-studio" / "models",
+    Path.home() / ".cache" / "lm-studio" / "hub" / "models",
+    Path.home() / ".lmstudio" / "models",
+    Path.home() / ".lmstudio" / "hub" / "models",
+]
 AI_MODELS = config.AI_MODELS
 ROUTER_MODEL_NAME = getattr(config, "ROUTER_MODEL_NAME", "ai-router-model")
 
@@ -117,13 +116,13 @@ def _as_path_list(value):
 
 def sync_models():
     """Replicates your ai-sync logic: flat symlinks with name cleaning."""
-    sources = []
-    for p in _as_path_list(LMS_CACHE):
-        if p not in sources:
-            sources.append(p)
-    for p in _as_path_list(LMS_CACHE_EXTRA):
-        if p not in sources:
-            sources.append(p)
+    if LMS_CACHE is not None:
+        sources = _as_path_list(LMS_CACHE)
+    else:
+        sources = list(DEFAULT_MODEL_SOURCES)
+        for p in _as_path_list(LMS_CACHE_EXTRA):
+            if p not in sources:
+                sources.append(p)
 
     print("🔄 Syncing models from:")
     for src in sources:

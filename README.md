@@ -38,12 +38,19 @@ For each incoming request:
 2. If remote is reachable (**online**), requests are forwarded to `REMOTE_URL` using remote credentials/model.
 3. If remote is unreachable (**offline**), requests are forwarded to `LOCAL_URL` using local credentials/model.
 
-At startup, it also syncs all `*.gguf` models from:
+At startup, it also syncs all `*.gguf` models into:
 
-- source: `~/.cache/lm-studio/models`
-- source: `~/.lmstudio/models` (LM Studio primary GGUF location on some installs)
-- source: `~/.lmstudio/hub/models` (metadata-only on some installs; no GGUF files)
 - destination: `~/.local/share/ai-models` (flat symlink layout)
+
+**Search behavior:**
+
+- If `LMS_CACHE` is set in `~/.config/ai-router/config.py`, SOAIRO scans **only** that path.
+- If `LMS_CACHE` is `None`/not set, SOAIRO scans the defaults:
+  - `~/.cache/lm-studio/models`
+  - `~/.cache/lm-studio/hub/models`
+  - `~/.lmstudio/models`
+  - `~/.lmstudio/hub/models`
+- If `LMS_CACHE_EXTRA` is provided, those paths are also scanned (only when `LMS_CACHE` is not set).
 
 If no `*.gguf` files are found, the sync log will explicitly report that nothing was linked.
 

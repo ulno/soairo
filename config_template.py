@@ -40,12 +40,15 @@ LOCAL_API_KEY = "local"
 LOCAL_SERVICE = "llama-local.service"
 
 # --- Paths ---
-# Primary LM‑Studio cache (legacy location).
-LMS_CACHE = Path(f"{Path.home()}/.cache/lm-studio/models")
-# Additional model cache locations to scan (if they exist).
-LMS_CACHE_EXTRA = [
-    Path(f"{Path.home()}/.lmstudio/hub/models"),
-    Path(f"{Path.home()}/.lmstudio/models"),
-]
+# Model cache override.
+# If LMS_CACHE is set, SOAIRO scans ONLY this path.
+# If LMS_CACHE is None/undefined, SOAIRO scans the defaults:
+# - ~/.cache/lm-studio/models
+# - ~/.cache/lm-studio/hub/models
+# - ~/.lmstudio/models
+# - ~/.lmstudio/hub/models
+LMS_CACHE = None
+# Optional additional model cache locations to scan (used only when LMS_CACHE is None).
+LMS_CACHE_EXTRA = []
 # Destination for the flat symlink cache used by the local Llama server.
 AI_MODELS = Path(f"{Path.home()}/.local/share/ai-models")
