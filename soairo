@@ -720,6 +720,25 @@ def restart_services_for_route(cfg: dict[str, Any], route: Route) -> None:
         warn("  systemctl --user start soairo.service")
 
 
+def wait_for_route_ready(cfg: dict[str, Any], route: Route, timeout: float = 180.0) -> bool:
+    listen_port = int(get_global(cfg, "listen_port", 8084))
+    router_ready = wait_for_url(f"http://127.0.0.1:{listen_port}/v1/models", timeout=timeout)
+    if not router_ready:
+        return False
+
+    if route.kind == MODE_LOCAL:
+        return wait_for_url(route.url.rstrip("/") + "/models", timeout=timeout)
+
+    if route.health_url:
+        ok_health, _ = health_check(
+            route.health_url,
+            float(get_global(cfg, "health_check_timeout", 3.0)),
+        )
+        return ok_health
+
+    return True
+
+
 def select_route(cfg: dict[str, Any], selector: str) -> None:
     route = find_route(cfg, selector)
     state = get_state()
@@ -728,17 +747,39 @@ def select_route(cfg: dict[str, Any], selector: str) -> None:
     state["active_model"] = route.model
     state["active_url"] = route.url
     state["last_switch_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    state["local_suspended"] = False
     write_state(state)
 
     update_runtime_integrations(cfg, route)
     restart_services_for_route(cfg, route)
     ok(f"Selected route [{route.index}] {route.name} ({route.kind})")
 
+    print()
+    print("Waiting for selected route to become ready...")
+    if wait_for_route_ready(cfg, route):
+        ok("Selected route is ready.")
+    else:
+        warn("Selected route did not become ready within the timeout.")
+
+    print()
+    show_status(cfg)
+
 
 def fetch_json(url: str, headers: dict[str, str] | None = None, timeout: float = 5.0) -> Any:
     req = urllib.request.Request(url, headers=headers or {}, method="GET")
     with urllib.request.urlopen(req, timeout=timeout) as response:
         return json.loads(response.read().decode("utf-8"))
+
+
+def wait_for_url(url: str, timeout: float, interval: float = 2.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            fetch_json(url, timeout=5.0)
+            return True
+        except Exception:
+            time.sleep(interval)
+    return False
 
 
 def _extract_text_parts(value: Any) -> list[str]:
@@ -1014,6 +1055,58 @@ def service_unit_text() -> str:
     )
 
 
+def suspend_local(cfg: dict[str, Any]) -> None:
+    local_service = str(get_global(cfg, "local_service", "llama-local.service"))
+    state = get_state()
+    state["local_suspended"] = True
+    write_state(state)
+
+    if service_is_active(local_service):
+        systemctl_user("stop", local_service, check=False)
+        ok(f"Stopped {local_service}")
+    else:
+        ok(f"{local_service} is already inactive")
+
+    notify(APP_NAME, "Local llama.cpp service suspended.")
+    print()
+    show_status(cfg)
+
+
+def wakeup_local(cfg: dict[str, Any]) -> None:
+    state = get_state()
+    route = active_route(cfg)
+    local_service = str(get_global(cfg, "local_service", "llama-local.service"))
+
+    if route.kind != MODE_LOCAL:
+        state["local_suspended"] = False
+        write_state(state)
+        ok("Active route is not local; nothing to wake up.")
+        print()
+        show_status(cfg)
+        return
+
+    if not state.get("local_suspended", False):
+        ok("Local route is active and not marked as suspended.")
+        print()
+        show_status(cfg)
+        return
+
+    write_local_runtime_files(cfg, route)
+    systemctl_user("restart", local_service)
+    state["local_suspended"] = False
+    write_state(state)
+
+    print("Waiting for local route to become ready...")
+    if wait_for_route_ready(cfg, route):
+        ok(f"Woke up {local_service} and local route is ready.")
+    else:
+        warn(f"{local_service} restarted, but readiness check timed out.")
+
+    notify(APP_NAME, "Local llama.cpp service resumed.")
+    print()
+    show_status(cfg)
+
+
 def llama_local_service_text() -> str:
     return textwrap.dedent(
         f"""\
@@ -1112,6 +1205,8 @@ def install_self() -> None:
     print(f"  - Edit config: {CONFIG_PATH}")
     print(f"  - Check status: {APP_SLUG} status")
     print(f"  - Select route: {APP_SLUG} 0  /  {APP_SLUG} local  /  {APP_SLUG} remote")
+    print("  - Starship config goes in: ~/.config/starship.toml")
+    print("  - Reference this file there: ~/.local/share/soairo/status_icon")
 
 
 def uninstall_self(purge_config: bool = False, purge_state: bool = False) -> None:
@@ -1160,7 +1255,7 @@ def parse_args() -> argparse.Namespace:
         "command",
         nargs="?",
         help=(
-            "Command or selector: install, uninstall, status, list, models, router, local, remote, or numeric route index"
+            "Command or selector: install, uninstall, status, list, models, router, local, remote, suspend, wakeup, help, or numeric route index"
         ),
     )
     parser.add_argument(
@@ -1178,16 +1273,21 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="With uninstall: also remove ~/.local/share/soairo/",
     )
-    return parser.parse_args()
+    return parser
 
 
 def main() -> None:
-    args = parse_args()
+    parser = parse_args()
+    args = parser.parse_args()
     cmd = args.command
 
     if cmd is None:
         cfg = load_config()
         show_status(cfg)
+        return
+
+    if cmd in {"help", "--help", "-h"}:
+        parser.print_help()
         return
 
     if cmd == "install":
@@ -1211,6 +1311,16 @@ def main() -> None:
     if cmd == "status":
         cfg = load_config()
         show_status(cfg)
+        return
+
+    if cmd == "suspend":
+        cfg = load_config()
+        suspend_local(cfg)
+        return
+
+    if cmd == "wakeup":
+        cfg = load_config()
+        wakeup_local(cfg)
         return
 
     if cmd == "router":

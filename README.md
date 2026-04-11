@@ -147,6 +147,9 @@ soairo uninstall
 soairo router
 soairo local
 soairo remote
+soairo suspend
+soairo wakeup
+soairo help
 soairo 0
 soairo 1
 soairo 2
@@ -165,6 +168,9 @@ soairo 2
 | `soairo router` | Run the local router daemon |
 | `soairo local` | Select the route tagged/named `local` |
 | `soairo remote` | Select the route tagged/named `remote` |
+| `soairo suspend` | Stop `llama-local.service` and mark the local route as suspended so laptop suspend/hibernate can free model RAM |
+| `soairo wakeup` | Re-check the active route and restart `llama-local.service` if the selected route is local and had been suspended |
+| `soairo help` | Show the same command help as `soairo --help` |
 | `soairo 0` | Select route index 0 |
 | `soairo 1` | Select route index 1 |
 | `soairo <name>` | Select route by configured name |
@@ -318,6 +324,10 @@ When you select a route, SOAIRO:
    - writes local runtime files
    - restarts `llama-local.service`
 6. restarts `soairo.service` if active
+7. waits for the selected route to become ready
+8. shows status automatically after the switch
+
+This post-switch status display is intentional: it helps trigger model loading and gives immediate feedback that the selected route is actually usable.
 
 ### Starship status icon
 
@@ -403,11 +413,15 @@ Zed parsing is tolerant of trailing commas.
 
 ### 3) Starship integration
 
-SOAIRO writes:
+Put your Starship configuration in:
+
+- `~/.config/starship.toml`
+
+SOAIRO writes the current route indicator to:
 
 - `~/.local/share/soairo/status_icon`
 
-Suggested Starship module:
+A minimal Starship module is:
 
 ```toml
 [custom.soairo_mode]
@@ -489,6 +503,16 @@ It also:
 - reloads systemd user units
 - enables and starts `soairo.service`
 
+If you use Starship, put the prompt configuration into:
+
+- `~/.config/starship.toml`
+
+and point it at:
+
+- `~/.local/share/soairo/status_icon`
+
+using the `custom.soairo_mode` module described in the Starship integration section above.
+
 ### Optional abc shell setup
 
 After installation, you can run:
@@ -520,6 +544,24 @@ soairo local
 soairo remote
 soairo 0
 soairo 1
+```
+
+Suspend local llama service before laptop suspend/hibernate:
+
+```bash
+soairo suspend
+```
+
+Wake it up again afterwards if the active route is still local:
+
+```bash
+soairo wakeup
+```
+
+Show command help:
+
+```bash
+soairo help
 ```
 
 ---
@@ -554,6 +596,14 @@ python3 tests/smoke-local.py --model Qwen3.5-35B-A3B
 ```
 
 This is useful after installation, after changing local model configuration, or before publishing changes.
+
+If you are testing local routes after a suspend/hibernate cycle, you can also use:
+
+```bash
+soairo wakeup
+```
+
+before running the smoke test.
 
 ---
 
@@ -593,6 +643,41 @@ Files moved there may be named like:
 - `wrapper-config_template.py`
 
 These are no longer the canonical interface and are kept only to document the migration.
+
+---
+
+## Suspend / Wakeup
+
+SOAIRO includes two convenience commands for laptop workflows where you want to free local model RAM before suspend or hibernate:
+
+### `soairo suspend`
+
+This command:
+
+- marks the current local runtime as suspended
+- stops `llama-local.service`
+
+Use it before suspending or hibernating your laptop if a local model is loaded and you want to free memory cleanly.
+
+### `soairo wakeup`
+
+This command:
+
+- checks the currently selected route
+- if the selected route is local and had been suspended, rewrites the local runtime files and restarts `llama-local.service`
+- waits for the local route to become ready
+- shows status afterwards
+
+If the active route is remote, `soairo wakeup` will simply report that there is nothing local to resume.
+
+### Typical workflow
+
+```bash
+soairo local
+soairo suspend
+# suspend / hibernate laptop
+soairo wakeup
+```
 
 ---
 
