@@ -1,0 +1,1241 @@
+#!/usr/bin/env python3
+"""
+SOAIRO — Sovereign AI Router
+Pronounced: "soh-eye-roh"
+
+Unified single-file CLI for:
+- install / uninstall
+- status / list
+- route selection by index or alias
+- local router daemon mode
+- local llama.cpp runtime file generation
+
+This is a first-pass unified implementation intended for single-user Linux/systemd
+setups. It keeps dependencies to the Python standard library only.
+
+Config:
+  ~/.config/soairo/config.toml
+
+Runtime state:
+  ~/.local/share/soairo/
+
+Notes:
+- Requires Python 3.11+ for tomllib.
+- Uses systemctl --user.
+- Uses notify-send if available.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import textwrap
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    sys.stderr.write("Python 3.11+ is required (missing tomllib).\n")
+    sys.exit(1)
+
+
+APP_NAME = "SOAIRO"
+APP_SLUG = "soairo"
+APP_PRONUNCIATION = "soh-eye-roh"
+DEFAULT_VERSION = "0.2.0"
+
+HOME = Path.home()
+CONFIG_DIR = HOME / ".config" / APP_SLUG
+CONFIG_PATH = CONFIG_DIR / "config.toml"
+STATE_DIR = HOME / ".local" / "share" / APP_SLUG
+STATE_PATH = STATE_DIR / "state.json"
+ENV_PATH = STATE_DIR / "env.sh"
+STATUS_ICON_PATH = STATE_DIR / "status_icon"
+CURRENT_LOCAL_MODEL_PATH = STATE_DIR / "current-local-model"
+LOCAL_MODEL_CONF_PATH = STATE_DIR / "local-model.conf"
+LLAMA_LOCAL_ENV_PATH = STATE_DIR / "llama-local.env"
+
+BIN_DIR = HOME / ".local" / "bin"
+INSTALLED_SCRIPT_PATH = BIN_DIR / APP_SLUG
+AIRO_SYMLINK_PATH = BIN_DIR / "airo"
+
+SYSTEMD_USER_DIR = HOME / ".config" / "systemd" / "user"
+SOAIRO_SERVICE_PATH = SYSTEMD_USER_DIR / "soairo.service"
+LLAMA_LOCAL_SERVICE_PATH = SYSTEMD_USER_DIR / "llama-local.service"
+
+AI_MODELS_DIR_DEFAULT = HOME / ".local" / "share" / "ai-models"
+DEFAULT_MODEL_SOURCES = [
+    HOME / ".cache" / "lm-studio" / "models",
+    HOME / ".cache" / "lm-studio" / "hub" / "models",
+    HOME / ".lmstudio" / "models",
+    HOME / ".lmstudio" / "hub" / "models",
+]
+
+MODE_LOCAL = "local"
+MODE_REMOTE = "remote"
+
+# Useful powers of two for token configuration:
+# 2**15 = 32768
+# 2**16 = 65536
+# 2**17 = 131072
+# 2**18 = 262144
+TOKENS_DEFAULTS = {
+    MODE_REMOTE: {
+        "max_tokens": 131072,
+        "max_output_tokens": 16384,
+        "max_completion_tokens": 32768,
+    },
+    MODE_LOCAL: {
+        "max_tokens": 32768,
+        "max_output_tokens": 8192,
+        "max_completion_tokens": 16384,
+    },
+}
+
+EMOJI_BY_MODE = {
+    MODE_REMOTE: "🧠🌐",
+    MODE_LOCAL: "🧠💻",
+}
+
+
+def version() -> str:
+    version_path = Path(__file__).resolve().parent / "VERSION"
+    try:
+        if version_path.is_file():
+            value = version_path.read_text(encoding="utf-8").strip()
+            if value:
+                return value
+    except Exception:
+        pass
+    return DEFAULT_VERSION
+
+
+VERSION = version()
+
+
+@dataclass
+class Route:
+    index: int
+    name: str
+    kind: str  # local | remote
+    description: str
+    model: str
+    url: str
+    api_key: str
+    health_url: str | None = None
+    local_model_file: str | None = None
+    local_model_alias: str | None = None
+    local_service: str | None = None
+    tags: list[str] | None = None
+
+    def matches(self, selector: str) -> bool:
+        if selector == str(self.index):
+            return True
+        if selector == self.name:
+            return True
+        if self.tags and selector in self.tags:
+            return True
+        if selector == self.kind:
+            return True
+        return False
+
+
+def log(msg: str) -> None:
+    print(msg)
+
+
+def warn(msg: str) -> None:
+    print(f"⚠️ {msg}", file=sys.stderr)
+
+
+def ok(msg: str) -> None:
+    print(f"✅ {msg}")
+
+
+def fail(msg: str, code: int = 1) -> None:
+    print(f"❌ {msg}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def run(
+    cmd: list[str],
+    check: bool = True,
+    capture_output: bool = False,
+    text: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    log(f"[RUN] {' '.join(cmd)}")
+    return subprocess.run(
+        cmd,
+        check=check,
+        capture_output=capture_output,
+        text=text,
+    )
+
+
+def command_exists(name: str) -> bool:
+    return shutil.which(name) is not None
+
+
+def ensure_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+
+
+def atomic_write(path: Path, content: str, mode: int | None = None) -> None:
+    ensure_dir(path.parent)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(content, encoding="utf-8")
+    if mode is not None:
+        os.chmod(tmp, mode)
+    tmp.replace(path)
+
+
+def read_json(path: Path, default: Any) -> Any:
+    if not path.is_file():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def write_json(path: Path, data: Any) -> None:
+    atomic_write(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n", 0o644)
+
+
+def mask_secret(value: str | None) -> str:
+    if not value:
+        return "(empty)"
+    if value.startswith("env:"):
+        return value
+    if len(value) <= 4:
+        return "****"
+    return f"{'*' * (len(value) - 4)}{value[-4:]}"
+
+
+def expand_path(value: str | None) -> Path | None:
+    if value is None:
+        return None
+    return Path(os.path.expanduser(value))
+
+
+def resolve_secret(value: str | None) -> str:
+    if not value:
+        return ""
+    if value.startswith("env:"):
+        return os.environ.get(value.split(":", 1)[1], "")
+    return value
+
+
+def load_config() -> dict[str, Any]:
+    if not CONFIG_PATH.is_file():
+        fail(
+            f"Config not found at {CONFIG_PATH}. Run '{APP_SLUG} install' first or create it."
+        )
+    try:
+        return tomllib.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    except Exception as e:
+        fail(f"Failed to parse config {CONFIG_PATH}: {e}")
+    return {}
+
+
+def default_config_text() -> str:
+    template_path = Path(__file__).resolve().parent / "config_template.toml"
+    try:
+        if template_path.is_file():
+            return template_path.read_text(encoding="utf-8")
+    except Exception as e:
+        warn(f"Failed to read config template at {template_path}: {e}")
+
+    fail(
+        f"Missing config template: {template_path}. "
+        "Please ensure config_template.toml is present next to the soairo script."
+    )
+    return ""
+
+
+def parse_routes(cfg: dict[str, Any]) -> list[Route]:
+    routes_raw = cfg.get("routes")
+    if not isinstance(routes_raw, list) or not routes_raw:
+        fail("Config must contain at least one [[routes]] entry.")
+
+    global_cfg = cfg.get("global", {})
+    local_service = str(global_cfg.get("local_service", "llama-local.service"))
+
+    routes: list[Route] = []
+    for idx, item in enumerate(routes_raw):
+        if not isinstance(item, dict):
+            fail(f"Invalid route entry at index {idx}.")
+        name = str(item.get("name", f"route-{idx}"))
+        kind = str(item.get("kind", "")).strip().lower()
+        if kind not in {MODE_LOCAL, MODE_REMOTE}:
+            fail(f"Route '{name}' has invalid kind '{kind}'. Use 'local' or 'remote'.")
+        tags = item.get("tags", [])
+        if not isinstance(tags, list):
+            tags = []
+        route = Route(
+            index=idx,
+            name=name,
+            kind=kind,
+            description=str(item.get("description", "")),
+            model=str(item.get("model", "")),
+            url=str(item.get("url", "")),
+            api_key=str(item.get("api_key", "")),
+            health_url=str(item.get("health_url", "")) or None,
+            local_model_file=str(item.get("local_model_file", "")) or None,
+            local_model_alias=str(item.get("local_model_alias", "local")) or "local",
+            local_service=str(item.get("local_service", local_service)) or local_service,
+            tags=[str(t) for t in tags],
+        )
+        route.max_tokens = int(item.get("max_tokens", TOKENS_DEFAULTS[kind]["max_tokens"]))
+        route.max_output_tokens = int(
+            item.get("max_output_tokens", TOKENS_DEFAULTS[kind]["max_output_tokens"])
+        )
+        route.max_completion_tokens = int(
+            item.get(
+                "max_completion_tokens",
+                TOKENS_DEFAULTS[kind]["max_completion_tokens"],
+            )
+        )
+        routes.append(route)
+    return routes
+
+
+def get_global(cfg: dict[str, Any], key: str, default: Any) -> Any:
+    global_cfg = cfg.get("global", {})
+    return global_cfg.get(key, default)
+
+
+def get_global_paths(cfg: dict[str, Any]) -> dict[str, Any]:
+    global_cfg = cfg.get("global", {})
+    paths = global_cfg.get("paths", {})
+    return paths if isinstance(paths, dict) else {}
+
+
+def get_global_integrations(cfg: dict[str, Any]) -> dict[str, Any]:
+    global_cfg = cfg.get("global", {})
+    integrations = global_cfg.get("integrations", {})
+    return integrations if isinstance(integrations, dict) else {}
+
+
+def get_zed_limits_for_route(route: Route) -> dict[str, int]:
+    defaults = TOKENS_DEFAULTS[route.kind]
+    return {
+        "max_tokens": int(getattr(route, "max_tokens", defaults["max_tokens"])),
+        "max_output_tokens": int(
+            getattr(route, "max_output_tokens", defaults["max_output_tokens"])
+        ),
+        "max_completion_tokens": int(
+            getattr(route, "max_completion_tokens", defaults["max_completion_tokens"])
+        ),
+    }
+
+
+def get_state() -> dict[str, Any]:
+    return read_json(
+        STATE_PATH,
+        {
+            "selected_route": None,
+            "active_route": None,
+            "active_model": None,
+            "active_url": None,
+            "last_switch_at": None,
+        },
+    )
+
+
+def write_state(data: dict[str, Any]) -> None:
+    ensure_dir(STATE_DIR)
+    write_json(STATE_PATH, data)
+
+
+def selected_route_name(cfg: dict[str, Any], routes: list[Route]) -> str:
+    state = get_state()
+    selected = state.get("selected_route")
+    if isinstance(selected, str) and any(r.name == selected for r in routes):
+        return selected
+    default_route = str(get_global(cfg, "default_route", routes[0].name))
+    if any(r.name == default_route for r in routes):
+        return default_route
+    return routes[0].name
+
+
+def find_route(cfg: dict[str, Any], selector: str | None = None) -> Route:
+    routes = parse_routes(cfg)
+    if selector is None:
+        selector = selected_route_name(cfg, routes)
+    for route in routes:
+        if route.matches(selector):
+            return route
+    fail(f"No route matches selector '{selector}'.")
+    raise AssertionError
+
+
+def list_routes(cfg: dict[str, Any]) -> None:
+    routes = parse_routes(cfg)
+    selected = selected_route_name(cfg, routes)
+    print(f"{APP_NAME} {VERSION} — configured routes")
+    for route in routes:
+        marker = "*" if route.name == selected else " "
+        tags = f" tags={','.join(route.tags)}" if route.tags else ""
+        print(
+            f"{marker} [{route.index}] {route.name:<12} kind={route.kind:<6} model={route.model}{tags}"
+        )
+        print(
+            "    "
+            f"tokens: max={getattr(route, 'max_tokens', '-')}, "
+            f"output={getattr(route, 'max_output_tokens', '-')}, "
+            f"completion={getattr(route, 'max_completion_tokens', '-')}"
+        )
+        if route.description:
+            print(f"    {route.description}")
+
+
+def notify(title: str, body: str) -> None:
+    if command_exists("notify-send"):
+        try:
+            subprocess.run(["notify-send", title, body], check=False)
+        except Exception:
+            pass
+
+
+def health_check(url: str | None, timeout: float) -> tuple[bool, str]:
+    if not url:
+        return False, "no health_url configured"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            code = r.getcode()
+            if code == 200:
+                return True, "health check OK (200)"
+            return False, f"health check returned {code}"
+    except urllib.error.HTTPError as e:
+        return False, f"health check HTTPError {e.code}"
+    except urllib.error.URLError as e:
+        return False, f"health check URLError: {e.reason}"
+    except Exception as e:
+        return False, f"health check error {type(e).__name__}: {e}"
+
+
+def model_sources(cfg: dict[str, Any]) -> list[Path]:
+    paths = get_global_paths(cfg)
+    lms_cache = paths.get("lms_cache", "")
+    if isinstance(lms_cache, str) and lms_cache.strip():
+        return [expand_path(lms_cache)]  # type: ignore[list-item]
+    sources = list(DEFAULT_MODEL_SOURCES)
+    extra = paths.get("lms_cache_extra", [])
+    if isinstance(extra, list):
+        for item in extra:
+            p = expand_path(str(item))
+            if p and p not in sources:
+                sources.append(p)
+    return sources
+
+
+def sync_models(cfg: dict[str, Any]) -> tuple[int, int]:
+    paths = get_global_paths(cfg)
+    ai_models = expand_path(str(paths.get("ai_models", AI_MODELS_DIR_DEFAULT)))
+    if ai_models is None:
+        fail("Invalid ai_models path.")
+    ensure_dir(ai_models)
+
+    sources = model_sources(cfg)
+    print("🔄 Syncing models from:")
+    for src in sources:
+        if src.is_dir():
+            print(f"  - {src}")
+        else:
+            print(f"  - {src} (missing)")
+
+    for link in ai_models.glob("*.gguf"):
+        if link.is_symlink():
+            link.unlink()
+
+    found = 0
+    linked = 0
+    skipped = 0
+    for source in sources:
+        if not source.is_dir():
+            continue
+        for gguf_path in source.rglob("*.gguf"):
+            found += 1
+            filename = gguf_path.name
+            model_dir_name = gguf_path.parent.name
+            clean_name = model_dir_name.replace("-GGUF", "").replace("-gguf", "")
+
+            if filename.startswith("mmproj-"):
+                link_name = filename
+            else:
+                link_name = f"{clean_name}.gguf"
+
+            link_path = ai_models / link_name
+
+            if link_path.exists() or link_path.is_symlink():
+                skipped += 1
+                print(f"  - skip existing link target name: {link_name} -> {gguf_path}")
+                continue
+
+            try:
+                os.symlink(gguf_path, link_path)
+                linked += 1
+                print(f"  - linked {link_name} -> {gguf_path}")
+            except FileExistsError:
+                skipped += 1
+                print(f"  - skip existing link target name: {link_name} -> {gguf_path}")
+
+    if found == 0:
+        warn("No .gguf models found in any configured source.")
+    ok(
+        f"Sync complete. Found {found} gguf file(s), linked {linked}, skipped {skipped} into {ai_models}"
+    )
+    return found, linked
+
+
+def resolve_local_model_file(cfg: dict[str, Any], route: Route) -> Path:
+    if route.kind != MODE_LOCAL:
+        fail(f"Route '{route.name}' is not a local route.")
+
+    if route.local_model_file:
+        p = expand_path(route.local_model_file)
+        if p and p.is_file():
+            return p
+        fail(f"Configured local_model_file not found: {route.local_model_file}")
+
+    paths = get_global_paths(cfg)
+    ai_models = expand_path(str(paths.get("ai_models", AI_MODELS_DIR_DEFAULT)))
+    if ai_models is None:
+        fail("Invalid ai_models path.")
+    candidate = ai_models / f"{route.model}.gguf"
+    if candidate.is_file():
+        return candidate
+
+    matches = list(ai_models.glob("*.gguf"))
+    for m in matches:
+        if m.stem.lower() == route.model.lower():
+            return m
+
+    fail(
+        f"Could not resolve local model '{route.model}' in {ai_models}. "
+        "Set local_model_file explicitly or ensure sync_models created the symlink."
+    )
+    raise AssertionError
+
+
+def write_local_runtime_files(cfg: dict[str, Any], route: Route) -> None:
+    model_file = resolve_local_model_file(cfg, route)
+    ensure_dir(STATE_DIR)
+
+    local_model_conf = textwrap.dedent(
+        f"""\
+        MODEL_NAME={route.model}
+        MODEL_FILE={model_file}
+        MODEL_ALIAS={route.local_model_alias or "local"}
+        UPDATED_AT={time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        SOURCE=route:{route.name}
+        """
+    )
+    atomic_write(LOCAL_MODEL_CONF_PATH, local_model_conf, 0o644)
+    atomic_write(CURRENT_LOCAL_MODEL_PATH, route.model + "\n", 0o644)
+
+    env = textwrap.dedent(
+        f"""\
+        LLAMA_PORT=8083
+        LLAMA_MODELS_DIR={expand_path(str(get_global_paths(cfg).get("ai_models", AI_MODELS_DIR_DEFAULT)))}
+        LLAMA_GPU_LAYERS=99
+        LLAMA_CTX_SIZE=131072
+        LLAMA_PARALLEL=4
+        LLAMA_SLEEP_IDLE_SECONDS=900
+        LLAMA_MODELS_MAX=2
+        SOAIRO_SELECTED_MODEL_FILE={LOCAL_MODEL_CONF_PATH}
+        """
+    )
+    atomic_write(LLAMA_LOCAL_ENV_PATH, env, 0o644)
+
+
+def write_shell_env(cfg: dict[str, Any], route: Route) -> None:
+    integrations = get_global_integrations(cfg)
+    if not integrations.get("write_env", True):
+        return
+    listen_port = int(get_global(cfg, "listen_port", 8084))
+    mode = "offline" if route.kind == MODE_LOCAL else "online"
+    zed_limits = get_zed_limits_for_route(route)
+    content = textwrap.dedent(
+        f"""\
+        #!/bin/sh
+        # Generated by soairo. Do not edit manually.
+        export AI_CONTEXT_MODE="{mode}"
+        export AI_MAX_TOKENS="{zed_limits['max_tokens']}"
+        export OPENAI_BASE_URL="http://localhost:{listen_port}/v1"
+        export OPENAI_API_KEY="local"
+        """
+    )
+    atomic_write(ENV_PATH, content, 0o644)
+
+
+def write_status_icon(cfg: dict[str, Any], route: Route) -> None:
+    integrations = get_global_integrations(cfg)
+    if not integrations.get("write_status_icon", True):
+        return
+    icon = f"🧠{route.index}"
+    atomic_write(STATUS_ICON_PATH, icon, 0o644)
+
+
+def load_zed_settings(path: Path) -> tuple[dict[str, Any] | None, str | None]:
+    if not path.is_file():
+        return None, f"Zed settings not found at {path}"
+    raw = path.read_text(encoding="utf-8")
+    try:
+        return json.loads(raw), None
+    except Exception:
+        import re
+
+        sanitized = raw
+        for _ in range(5):
+            sanitized = re.sub(r",\s*([}\]])", r"\1", sanitized)
+        try:
+            return json.loads(sanitized), None
+        except Exception as e:
+            return None, f"Failed to parse Zed settings: {e}"
+
+
+def update_zed_model_entry(
+    provider_cfg: dict[str, Any],
+    model_name: str,
+    limits: dict[str, int],
+) -> bool:
+    models = provider_cfg.get("available_models")
+    if not isinstance(models, list):
+        return False
+    changed = False
+    for model in models:
+        if not isinstance(model, dict):
+            continue
+        if model.get("name") == model_name:
+            for key, value in limits.items():
+                if model.get(key) != value:
+                    model[key] = value
+                    changed = True
+    return changed
+
+
+def update_zed_config(cfg: dict[str, Any], route: Route) -> None:
+    integrations = get_global_integrations(cfg)
+    if not integrations.get("update_zed", True):
+        return
+
+    zed_path = HOME / ".config" / "zed" / "settings.json"
+    data, err = load_zed_settings(zed_path)
+    if err:
+        warn(err)
+        return
+    assert data is not None
+
+    router_model_name = str(get_global(cfg, "router_model_name", "ai-router-model"))
+    limits = get_zed_limits_for_route(route)
+    changed = False
+
+    lm = data.get("language_models")
+    if isinstance(lm, dict):
+        provider = lm.get("provider")
+        if isinstance(provider, dict):
+            oac = provider.get("openai_compatible")
+            if isinstance(oac, list):
+                for p in oac:
+                    if isinstance(p, dict):
+                        changed = update_zed_model_entry(p, router_model_name, limits) or changed
+            elif isinstance(oac, dict):
+                changed = update_zed_model_entry(oac, router_model_name, limits) or changed
+
+        oac_alt = lm.get("openai_compatible")
+        if isinstance(oac_alt, dict):
+            for _, provider_cfg in oac_alt.items():
+                if isinstance(provider_cfg, dict):
+                    changed = update_zed_model_entry(provider_cfg, router_model_name, limits) or changed
+        elif isinstance(oac_alt, list):
+            for p in oac_alt:
+                if isinstance(p, dict):
+                    changed = update_zed_model_entry(p, router_model_name, limits) or changed
+
+    if not changed:
+        log("ℹ️ No matching Zed model entry found/changed.")
+        return
+
+    atomic_write(zed_path, json.dumps(data, ensure_ascii=False, indent=2) + "\n", 0o644)
+    ok(
+        "Updated Zed model token limits to "
+        f"max_tokens={limits['max_tokens']}, "
+        f"max_output_tokens={limits['max_output_tokens']}, "
+        f"max_completion_tokens={limits['max_completion_tokens']} "
+        f"for route '{route.name}'."
+    )
+
+
+def update_runtime_integrations(cfg: dict[str, Any], route: Route, startup: bool = False) -> None:
+    write_shell_env(cfg, route)
+    write_status_icon(cfg, route)
+    update_zed_config(cfg, route)
+
+    integrations = get_global_integrations(cfg)
+    if integrations.get("notify", True):
+        title = f"{APP_NAME} route selected"
+        if startup:
+            title += " (startup)"
+        body = f"{route.name} [{route.index}] → {route.kind} / {route.model}"
+        notify(title, body)
+
+
+def systemctl_user(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    return run(["systemctl", "--user", *args], check=check)
+
+
+def service_is_active(name: str) -> bool:
+    result = subprocess.run(
+        ["systemctl", "--user", "is-active", "--quiet", name],
+        check=False,
+    )
+    return result.returncode == 0
+
+
+def restart_services_for_route(cfg: dict[str, Any], route: Route) -> None:
+    if route.kind == MODE_LOCAL:
+        write_local_runtime_files(cfg, route)
+        systemctl_user("restart", route.local_service or "llama-local.service")
+    else:
+        local_service = str(get_global(cfg, "local_service", "llama-local.service"))
+        if service_is_active(local_service):
+            systemctl_user("stop", local_service, check=False)
+
+    if service_is_active("soairo.service"):
+        systemctl_user("restart", "soairo.service")
+    else:
+        warn("soairo.service is not active. Start it with:")
+        warn("  systemctl --user start soairo.service")
+
+
+def select_route(cfg: dict[str, Any], selector: str) -> None:
+    route = find_route(cfg, selector)
+    state = get_state()
+    state["selected_route"] = route.name
+    state["active_route"] = route.name
+    state["active_model"] = route.model
+    state["active_url"] = route.url
+    state["last_switch_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    write_state(state)
+
+    update_runtime_integrations(cfg, route)
+    restart_services_for_route(cfg, route)
+    ok(f"Selected route [{route.index}] {route.name} ({route.kind})")
+
+
+def fetch_json(url: str, headers: dict[str, str] | None = None, timeout: float = 5.0) -> Any:
+    req = urllib.request.Request(url, headers=headers or {}, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def _extract_text_parts(value: Any) -> list[str]:
+    parts: list[str] = []
+
+    if isinstance(value, str):
+        text = value.strip()
+        if text:
+            parts.append(text)
+        return parts
+
+    if isinstance(value, list):
+        for item in value:
+            if isinstance(item, str):
+                text = item.strip()
+                if text:
+                    parts.append(text)
+            elif isinstance(item, dict):
+                if item.get("type") == "text" and isinstance(item.get("text"), str):
+                    text = item["text"].strip()
+                    if text:
+                        parts.append(text)
+
+    return parts
+
+
+def _extract_chat_text(data: Any) -> str | None:
+    try:
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices:
+            return None
+
+        first = choices[0]
+        if not isinstance(first, dict):
+            return None
+
+        message = first.get("message")
+        if isinstance(message, dict):
+            content_parts = _extract_text_parts(message.get("content"))
+            if content_parts:
+                return "\n".join(content_parts)
+
+            reasoning_parts = _extract_text_parts(message.get("reasoning_content"))
+            if reasoning_parts:
+                return "\n".join(reasoning_parts)
+
+        text_parts = _extract_text_parts(first.get("text"))
+        if text_parts:
+            return "\n".join(text_parts)
+
+        delta = first.get("delta")
+        if isinstance(delta, dict):
+            content_parts = _extract_text_parts(delta.get("content"))
+            if content_parts:
+                return "\n".join(content_parts)
+
+            reasoning_parts = _extract_text_parts(delta.get("reasoning_content"))
+            if reasoning_parts:
+                return "\n".join(reasoning_parts)
+    except Exception:
+        return None
+
+    return None
+
+
+def send_chat(
+    route: Route,
+    listen_port: int,
+    prompt: str,
+    model_name: str,
+    max_tokens: int = 1024,
+    timeout: int = 15,
+) -> tuple[bool, str]:
+    payload = {
+        "model": model_name,
+        "messages": [
+            {"role": "system", "content": "You MUST respond with exactly: OK"},
+            {"role": "user", "content": prompt},
+        ],
+        "max_tokens": max_tokens,
+        "temperature": 0,
+    }
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{listen_port}/v1/chat/completions",
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        extracted = _extract_chat_text(data)
+        if extracted is not None:
+            return True, extracted
+        return True, json.dumps(data, ensure_ascii=False, indent=2)
+    except urllib.error.HTTPError as e:
+        return False, f"{e.code} {e.read().decode()}"
+    except Exception as e:
+        return False, str(e)
+
+
+def show_status(cfg: dict[str, Any]) -> None:
+    routes = parse_routes(cfg)
+    selected = selected_route_name(cfg, routes)
+    route = find_route(cfg, selected)
+    state = get_state()
+    listen_host = str(get_global(cfg, "listen_host", "127.0.0.1"))
+    listen_port = int(get_global(cfg, "listen_port", 8084))
+    timeout = float(get_global(cfg, "health_check_timeout", 3.0))
+    router_model_name = str(get_global(cfg, "router_model_name", "ai-router-model"))
+
+    print(f"{APP_NAME} {VERSION} — status")
+    print(f"Pronunciation: {APP_PRONUNCIATION}")
+    print()
+    print("== Configuration ==")
+    print(f"CONFIG_PATH: {CONFIG_PATH}")
+    print(f"STATE_PATH: {STATE_PATH}")
+    print(f"LISTEN: http://{listen_host}:{listen_port}/v1")
+    print(f"ROUTER_MODEL_NAME: {router_model_name}")
+    print(f"SELECTED_ROUTE: {selected}")
+    print(f"ACTIVE_ROUTE: {state.get('active_route')}")
+    print(f"ACTIVE_MODEL: {state.get('active_model')}")
+    print(f"ACTIVE_URL: {state.get('active_url')}")
+    print(f"LAST_SWITCH_AT: {state.get('last_switch_at')}")
+
+    print()
+    print("== Selected Route ==")
+    print(f"Index: {route.index}")
+    print(f"Name: {route.name}")
+    print(f"Kind: {route.kind}")
+    print(f"Model: {route.model}")
+    print(f"URL: {route.url}")
+    print(f"API key: {mask_secret(route.api_key)}")
+    if route.health_url:
+        ok_health, reason = health_check(route.health_url, timeout)
+        print(f"Health: {'online' if ok_health else 'offline'} ({reason})")
+
+    print()
+    print("== Services ==")
+    print(f"soairo.service: {'active' if service_is_active('soairo.service') else 'inactive'}")
+    local_service = route.local_service or str(get_global(cfg, "local_service", "llama-local.service"))
+    print(f"{local_service}: {'active' if service_is_active(local_service) else 'inactive'}")
+
+    print()
+    print("== Model Sync ==")
+    paths = get_global_paths(cfg)
+    print(f"AI_MODELS: {paths.get('ai_models', str(AI_MODELS_DIR_DEFAULT))}")
+    print("Sources:")
+    for src in model_sources(cfg):
+        print(f"  - {src}{'' if src.is_dir() else ' (missing)'}")
+
+    print()
+    print("== Test Chat ==")
+    success, result = send_chat(route, listen_port, "Say OK", router_model_name)
+    if success:
+        preview = result.strip()
+        if not preview:
+            print("(empty response)")
+        else:
+            preview = " ".join(preview.split())
+            if len(preview) > 240:
+                preview = preview[:237] + "..."
+            print(preview)
+    else:
+        warn(f"Chat test failed: {result}")
+
+
+def router_models_response(cfg: dict[str, Any]) -> bytes:
+    router_model_name = str(get_global(cfg, "router_model_name", "ai-router-model"))
+    payload = {"data": [{"id": router_model_name, "object": "model"}]}
+    return json.dumps(payload).encode("utf-8")
+
+
+def active_route(cfg: dict[str, Any]) -> Route:
+    routes = parse_routes(cfg)
+    selected = selected_route_name(cfg, routes)
+    return find_route(cfg, selected)
+
+
+def proxy_target(route: Route, cfg: dict[str, Any]) -> tuple[str, str, str]:
+    if route.kind == MODE_LOCAL:
+        return route.url, route.model, resolve_secret(route.api_key)
+    return route.url, route.model, resolve_secret(route.api_key)
+
+
+def run_router(cfg: dict[str, Any]) -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    listen_host = str(get_global(cfg, "listen_host", "127.0.0.1"))
+    listen_port = int(get_global(cfg, "listen_port", 8084))
+
+    class SoairoProxy(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if "/models" in self.path:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(router_models_response(cfg))
+            else:
+                self.send_error(404)
+
+        def do_POST(self) -> None:
+            route = active_route(cfg)
+            target_base, target_model, target_key = proxy_target(route, cfg)
+
+            path_suffix = self.path.split("/v1")[-1]
+            full_url = target_base.rstrip("/") + path_suffix
+
+            content_length = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(content_length)
+
+            try:
+                data = json.loads(body)
+                data["model"] = target_model
+                body = json.dumps(data).encode("utf-8")
+            except Exception:
+                pass
+
+            headers = {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {target_key}",
+                "User-Agent": f"{APP_NAME}-Router/{VERSION}",
+            }
+
+            req = urllib.request.Request(
+                full_url,
+                data=body,
+                headers=headers,
+                method="POST",
+            )
+
+            try:
+                with urllib.request.urlopen(req) as response:
+                    self.send_response(response.status)
+                    for key, val in response.getheaders():
+                        if key.lower() not in ["transfer-encoding", "content-length"]:
+                            self.send_header(key, val)
+                    self.end_headers()
+                    while True:
+                        chunk = response.read(64)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+            except urllib.error.HTTPError as e:
+                self.send_error(e.code, f"Backend Error: {e.read().decode()}")
+            except Exception as e:
+                self.send_error(500, str(e))
+
+    print(f"--- {APP_NAME} {VERSION} router ---")
+    print(f"Listening on: http://{listen_host}:{listen_port}")
+    httpd = ThreadingHTTPServer((listen_host, listen_port), SoairoProxy)
+    httpd.serve_forever()
+
+
+def service_unit_text() -> str:
+    return textwrap.dedent(
+        f"""\
+        [Unit]
+        Description=SOAIRO — Sovereign AI Router
+        After=network-online.target
+
+        [Service]
+        Type=simple
+        Environment=PYTHONUNBUFFERED=1
+        ExecStart={INSTALLED_SCRIPT_PATH} router
+        Restart=on-failure
+
+        [Install]
+        WantedBy=default.target
+        """
+    )
+
+
+def llama_local_service_text() -> str:
+    return textwrap.dedent(
+        f"""\
+        [Unit]
+        Description=SOAIRO local llama.cpp service
+        After=network.target
+
+        [Service]
+        Type=simple
+        MemoryMax=80%
+        MemoryHigh=75%
+        ManagedOOMPreference=omit
+        OOMScoreAdjust=-1000
+        EnvironmentFile=-{LLAMA_LOCAL_ENV_PATH}
+        ExecStart=/bin/sh -c '. "{LOCAL_MODEL_CONF_PATH}" && exec /usr/bin/llama-server --model "$MODEL_FILE" --alias "${{MODEL_ALIAS:-local}}" --port "${{LLAMA_PORT:-8083}}" --n-gpu-layers "${{LLAMA_GPU_LAYERS:-99}}" --ctx-size "${{LLAMA_CTX_SIZE:-131072}}" --parallel "${{LLAMA_PARALLEL:-4}}" --sleep-idle-seconds "${{LLAMA_SLEEP_IDLE_SECONDS:-900}}" --models-max "${{LLAMA_MODELS_MAX:-2}}"'
+        Restart=on-failure
+        RestartSec=10s
+
+        [Install]
+        WantedBy=default.target
+        """
+    )
+
+
+def install_self() -> None:
+    ensure_dir(BIN_DIR)
+    ensure_dir(CONFIG_DIR)
+    ensure_dir(STATE_DIR)
+    ensure_dir(SYSTEMD_USER_DIR)
+
+    src = Path(__file__).resolve()
+    install_source = src
+
+    cwd_candidate = Path.cwd() / "soairo"
+    if cwd_candidate.is_file():
+        try:
+            if cwd_candidate.resolve() != src:
+                print(
+                    f"Detected a different local repo copy at {cwd_candidate}."
+                )
+                answer = input("Install that local copy instead? [y/N]: ").strip().lower()
+                if answer in {"y", "yes"}:
+                    install_source = cwd_candidate.resolve()
+        except Exception:
+            pass
+
+    try:
+        if install_source.resolve() != INSTALLED_SCRIPT_PATH.resolve():
+            shutil.copy2(install_source, INSTALLED_SCRIPT_PATH)
+            os.chmod(INSTALLED_SCRIPT_PATH, 0o755)
+            ok(f"Installed {APP_SLUG} to {INSTALLED_SCRIPT_PATH}")
+        else:
+            ok(f"{APP_SLUG} is already installed at {INSTALLED_SCRIPT_PATH}")
+    except FileNotFoundError:
+        shutil.copy2(install_source, INSTALLED_SCRIPT_PATH)
+        os.chmod(INSTALLED_SCRIPT_PATH, 0o755)
+        ok(f"Installed {APP_SLUG} to {INSTALLED_SCRIPT_PATH}")
+    except shutil.SameFileError:
+        ok(f"{APP_SLUG} is already installed at {INSTALLED_SCRIPT_PATH}")
+
+    if AIRO_SYMLINK_PATH.exists() or AIRO_SYMLINK_PATH.is_symlink():
+        AIRO_SYMLINK_PATH.unlink()
+    AIRO_SYMLINK_PATH.symlink_to(INSTALLED_SCRIPT_PATH.name)
+    ok(f"Created symlink {AIRO_SYMLINK_PATH} -> {INSTALLED_SCRIPT_PATH.name}")
+
+    version_src = install_source.parent / "VERSION"
+    if version_src.is_file():
+        try:
+            if version_src.resolve() != (BIN_DIR / "VERSION").resolve():
+                shutil.copy2(version_src, BIN_DIR / "VERSION")
+        except FileNotFoundError:
+            shutil.copy2(version_src, BIN_DIR / "VERSION")
+        except shutil.SameFileError:
+            pass
+
+    if not CONFIG_PATH.exists():
+        atomic_write(CONFIG_PATH, default_config_text(), 0o644)
+        ok(f"Created default config at {CONFIG_PATH}")
+    else:
+        warn(f"Config already exists at {CONFIG_PATH}; leaving unchanged.")
+
+    atomic_write(SOAIRO_SERVICE_PATH, service_unit_text(), 0o644)
+    atomic_write(LLAMA_LOCAL_SERVICE_PATH, llama_local_service_text(), 0o644)
+    ok(f"Installed systemd user units into {SYSTEMD_USER_DIR}")
+
+    cfg = load_config()
+    sync_models(cfg)
+
+    systemctl_user("daemon-reload")
+    systemctl_user("enable", "--now", "soairo.service")
+    systemctl_user("restart", "soairo.service")
+    ok("Enabled and restarted soairo.service")
+
+    print()
+    print("Next steps:")
+    print(f"  - Edit config: {CONFIG_PATH}")
+    print(f"  - Check status: {APP_SLUG} status")
+    print(f"  - Select route: {APP_SLUG} 0  /  {APP_SLUG} local  /  {APP_SLUG} remote")
+
+
+def uninstall_self(purge_config: bool = False, purge_state: bool = False) -> None:
+    systemctl_user("disable", "--now", "soairo.service", check=False)
+    systemctl_user("stop", "llama-local.service", check=False)
+
+    for path in [
+        SOAIRO_SERVICE_PATH,
+        LLAMA_LOCAL_SERVICE_PATH,
+        INSTALLED_SCRIPT_PATH,
+        AIRO_SYMLINK_PATH,
+        BIN_DIR / "VERSION",
+    ]:
+        if path.exists() or path.is_symlink():
+            path.unlink()
+            ok(f"Removed {path}")
+
+    if purge_state and STATE_DIR.exists():
+        for child in sorted(STATE_DIR.glob("*")):
+            if child.is_file() or child.is_symlink():
+                child.unlink()
+        try:
+            STATE_DIR.rmdir()
+        except OSError:
+            pass
+        ok(f"Purged state dir {STATE_DIR}")
+
+    if purge_config and CONFIG_PATH.exists():
+        CONFIG_PATH.unlink()
+        try:
+            CONFIG_DIR.rmdir()
+        except OSError:
+            pass
+        ok(f"Removed config {CONFIG_PATH}")
+
+    systemctl_user("daemon-reload", check=False)
+    ok("Uninstall completed.")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog=APP_SLUG,
+        description=f"{APP_NAME} — Sovereign AI Router ({APP_PRONUNCIATION})",
+    )
+    parser.add_argument(
+        "command",
+        nargs="?",
+        help=(
+            "Command or selector: install, uninstall, status, list, models, router, local, remote, or numeric route index"
+        ),
+    )
+    parser.add_argument(
+        "extra",
+        nargs="?",
+        help="Optional extra argument (currently unused for router).",
+    )
+    parser.add_argument(
+        "--purge-config",
+        action="store_true",
+        help="With uninstall: also remove ~/.config/soairo/config.toml",
+    )
+    parser.add_argument(
+        "--purge-state",
+        action="store_true",
+        help="With uninstall: also remove ~/.local/share/soairo/",
+    )
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    cmd = args.command
+
+    if cmd is None:
+        cfg = load_config()
+        show_status(cfg)
+        return
+
+    if cmd == "install":
+        install_self()
+        return
+
+    if cmd == "uninstall":
+        uninstall_self(args.purge_config, args.purge_state)
+        return
+
+    if cmd == "list":
+        cfg = load_config()
+        list_routes(cfg)
+        return
+
+    if cmd == "models":
+        cfg = load_config()
+        sync_models(cfg)
+        return
+
+    if cmd == "status":
+        cfg = load_config()
+        show_status(cfg)
+        return
+
+    if cmd == "router":
+        cfg = load_config()
+        run_router(cfg)
+        return
+
+    if cmd in {"local", "remote"}:
+        cfg = load_config()
+        select_route(cfg, cmd)
+        return
+
+    if cmd.isdigit():
+        cfg = load_config()
+        select_route(cfg, cmd)
+        return
+
+    cfg = load_config()
+    # Also allow route names directly.
+    try:
+        select_route(cfg, cmd)
+        return
+    except SystemExit:
+        raise
+
+
+if __name__ == "__main__":
+    main()

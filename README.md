@@ -1,407 +1,657 @@
 # SOAIRO — Sovereign AI Router
+
 > Pronounced "soh-eye-roh".
 
-A lightweight Python router for mobile/self-hosted workflows: it proxies LLM API requests to a remote self-hosted inference cluster when reachable (**online mode**), and falls back to local `llama.cpp` when not reachable (**offline mode**).
+SOAIRO is a small single-user Linux tool that gives you one stable local OpenAI-compatible endpoint while letting you manually switch between preconfigured **local** and **remote** models.
 
-It also synchronizes local model symlinks and updates workspace integration files so your editor/shell status follows connectivity changes automatically.
+It is designed for self-hosted workflows where you want:
 
-> Scope: this project is currently designed and documented for **single-user** setups.
+- one local endpoint for your tools: `http://localhost:8084/v1`
+- a simple command to switch active routing
+- local `llama.cpp` support for offline or on-device use
+- remote self-hosted inference for larger models
+- editor/shell integrations that stay in sync with the selected route
+
+SOAIRO now uses a **unified architecture**:
+
+- one main script: `soairo`
+- one optional alias: `airo`
+- one user service: `soairo.service`
+- one local llama service: `llama-local.service`
+- one config file: `~/.config/soairo/config.toml`
+- one tracked template file in the repository: `config_template.toml`
+- one runtime state directory: `~/.local/share/soairo/`
+
+The older `ai-router` compatibility wrappers are now considered retired. Legacy wrapper files and migration artifacts are kept under `obsolete/`, typically with a `wrapper-` prefix. The canonical interface is `soairo`.
 
 ---
 
 ## Table of Contents
 
 1. [Overview](#overview)
-2. [How Online/Offline Mode Works](#how-onlineoffline-mode-works)
-3. [Features](#features)
-4. [Installation](#installation)
-5. [Configuration](#configuration)
-6. [Optional Integrations](#optional-integrations)
-7. [Running & Service Management](#running--service-management)
-8. [Use Cases](#use-cases)
-9. [Known Limitations](#known-limitations)
-10. [Security Notes](#security-notes)
-11. [Uninstall](#uninstall)
-12. [Systemd Units](#systemd-units)
-13. [Troubleshooting](#troubleshooting)
-14. [License](#license)
+2. [How It Works](#how-it-works)
+3. [Commands](#commands)
+4. [Configuration](#configuration)
+5. [Route Selection](#route-selection)
+6. [Model Sync](#model-sync)
+7. [Integrations](#integrations)
+8. [Installation](#installation)
+9. [Smoke Test](#smoke-test)
+10. [Uninstall](#uninstall)
+11. [Use Cases](#use-cases)
+12. [Known Limitations](#known-limitations)
+13. [Security Notes](#security-notes)
+14. [Contributing](#contributing)
+15. [License](#license)
 
 ---
 
 ## Overview
 
-`ai-router.py` runs an OpenAI-compatible proxy on **`http://localhost:8084/v1`**.
+SOAIRO runs a local OpenAI-compatible router on:
 
-For each incoming request:
+- `http://localhost:8084/v1`
 
-1. It checks `HEALTH_URL` for the remote self-hosted cluster.
-2. If remote is reachable (**online**), requests are forwarded to `REMOTE_URL` using remote credentials/model.
-3. If remote is unreachable (**offline**), requests are forwarded to `LOCAL_URL` using local credentials/model.
+Your tools can always talk to that endpoint. SOAIRO then forwards requests to the currently selected route.
 
-At startup, it also syncs all `*.gguf` models into:
+A route is a preconfigured model target, for example:
 
-- destination: `~/.local/share/ai-models` (flat symlink layout)
+- a **local** `llama.cpp` model
+- a **remote** self-hosted inference endpoint
 
-**Search behavior:**
+Unlike the earlier auto-detection approach, SOAIRO is now primarily **manual-selection driven**:
 
-- If `LMS_CACHE` is set in `~/.config/ai-router/config.py`, SOAIRO scans **only** that path.
-- If `LMS_CACHE` is `None`/not set, SOAIRO scans the defaults:
-  - `~/.cache/lm-studio/models`
-  - `~/.cache/lm-studio/hub/models`
-  - `~/.lmstudio/models`
-  - `~/.lmstudio/hub/models`
-- If `LMS_CACHE_EXTRA` is provided, those paths are also scanned (only when `LMS_CACHE` is not set).
+- `soairo 0`
+- `soairo 1`
+- `soairo local`
+- `soairo remote`
 
-If no `*.gguf` files are found, the sync log will explicitly report that nothing was linked.
+This makes behavior more predictable and easier to control.
 
----
+When a **local** route is selected, SOAIRO:
 
-## How Online/Offline Mode Works
+1. syncs local model symlinks into `~/.local/share/ai-models`
+2. resolves the configured local model
+3. writes runtime files into `~/.local/share/soairo/`
+4. restarts `llama-local.service`
+5. updates shell/Zed/starship integration state
+6. restarts `soairo.service` if needed
 
-A background monitor thread checks remote health periodically and only reacts on **state changes** (online ↔ offline).  
-It uses a configurable timeout and debounce to avoid flapping:
+When a **remote** route is selected, SOAIRO:
 
-- `HEALTH_CHECK_TIMEOUT` (default `3.0s`)
-- `HEALTH_CHECK_DEBOUNCE` (default `2` consecutive checks required before switching mode)
-
-On each accepted mode change it:
-
-- Starts/stops local `llama-local.service`
-- Updates Zed model token limits (if configured)
-- Writes shell exports to `~/.local/share/ai-router/env.sh`
-- Writes an emoji status icon to `~/.local/share/ai-router/status_icon`
-- Sends a desktop notification via `notify-send`
-
-### Mode values
-
-- **online** (remote reachable):
-  - token limit: `131072`
-  - status icon: `🧠🌐`
-- **offline** (remote unreachable):
-  - token limit: `32768`
-  - status icon: `🧠💻`
+1. updates runtime state
+2. stops local llama service if appropriate
+3. updates shell/Zed/starship integration state
+4. routes requests to the configured remote endpoint
 
 ---
 
-## Features
+## How It Works
 
-- OpenAI-compatible local proxy endpoint
-- Automatic remote↔local failover
-- Online/offline context synchronization for workspace tools
-- Zed settings synchronization for `ai-router-model`
-- Shell environment export file generation
-- Starship-ready status icon file generation
-- Desktop notifications on mode switches
-- Optional integration helpers for Zed, abc, and Starship
-- User-level systemd installation/uninstallation workflow
-- Reinstall-safe config handling (`config.py` is preserved by default)
+SOAIRO has two main runtime pieces:
 
----
+### 1) `soairo.service`
+This runs the local router daemon:
 
-## Installation
+- listens on `127.0.0.1:8084`
+- exposes an OpenAI-compatible API
+- rewrites the incoming model to the selected route’s configured model
+- forwards requests to the selected local or remote backend
 
-### Prerequisites (Arch/CachyOS focus)
+### 2) `llama-local.service`
+This runs local `llama.cpp` when a local route is selected.
 
-- Python 3.9+
-- user systemd (`systemctl --user`)
-- `llama-server` available at `/usr/bin/llama-server`
-- optional desktop notifications: `notify-send` (package: `libnotify`)
-- optional: Zed, Starship, `uv`
+It reads runtime files from:
 
-### Install
+- `~/.local/share/soairo/local-model.conf`
+- `~/.local/share/soairo/llama-local.env`
 
-```bash
-git clone https://github.com/yourorg/ai-router.git
-cd ai-router
-chmod +x ./install-ai-router
-./install-ai-router install
-```
+This allows SOAIRO to switch local models by updating runtime files and restarting the service, without rewriting the unit file every time.
 
-### Install with optional integration helpers
+### Runtime state
 
-```bash
-./install-ai-router install --with-zed --with-abc --with-starship
-```
+SOAIRO stores mutable runtime state in:
 
-or
+- `~/.local/share/soairo/state.json`
 
-```bash
-./install-ai-router install --with-all
-```
-
-### Install without auto-enabling service
-
-```bash
-./install-ai-router install --no-enable
-```
-
-### Restart local llama service after install (if active)
-
-```bash
-./install-ai-router install --restart-local
-```
-
-### Dry-run (preview without changes)
-
-```bash
-./install-ai-router install --dry-run
-./install-ai-router install --with-all --dry-run
-./install-ai-router uninstall --dry-run
-```
+This includes the selected route and current active model metadata.
 
 ---
 
-## Use Cases
+## Commands
 
-This project works especially well when you want one stable local endpoint while your connectivity changes:
+SOAIRO is a single command-line tool.
 
-- **Laptop + home lab/remote server**  
-  Use remote self-hosted inference while online, with automatic fallback to local `llama.cpp` when disconnected.
-- **Travel / intermittent Wi‑Fi**  
-  Keep tooling pointed at `http://localhost:8084/v1` and let routing switch automatically.
-- **Single-user local workflow unification**  
-  Drive shell/editor integrations from one mode signal (`online`/`offline`) without changing app configs manually.
+### Default behavior
+
+With no arguments:
+
+```bash
+soairo
+```
+
+This behaves like:
+
+```bash
+soairo status
+```
+
+### Main commands
+
+```bash
+soairo status
+soairo list
+soairo models
+soairo install
+soairo uninstall
+soairo router
+soairo local
+soairo remote
+soairo 0
+soairo 1
+soairo 2
+```
+
+### Command summary
+
+| Command | Meaning |
+|---|---|
+| `soairo` | Show status |
+| `soairo status` | Show configuration, selected route, service state, and send a small test chat |
+| `soairo list` | List configured routes |
+| `soairo models` | Re-scan configured model directories and rebuild symlinks in `~/.local/share/ai-models` |
+| `soairo install` | Install script, symlink, config, and systemd services |
+| `soairo uninstall` | Remove installed files and services |
+| `soairo router` | Run the local router daemon |
+| `soairo local` | Select the route tagged/named `local` |
+| `soairo remote` | Select the route tagged/named `remote` |
+| `soairo 0` | Select route index 0 |
+| `soairo 1` | Select route index 1 |
+| `soairo <name>` | Select route by configured name |
 
 ---
 
 ## Configuration
 
-Runtime config is loaded from:
+SOAIRO uses:
 
-- `~/.config/ai-router/config.py`
+- `~/.config/soairo/config.toml`
 
-Runtime sync files (env/status) are stored under `~/.local/share/ai-router/`.
+This is the canonical config file.
 
-On first install, this file is created from `config_template.py`.
-On reinstall, existing config is **not overwritten**.
+### Config format
 
-Typical variables:
+The config is TOML-based and supports multiple routes.
 
-| Variable | Description |
+Typical top-level sections:
+
+- `[global]`
+- `[global.paths]`
+- `[global.integrations]`
+- `[[routes]]`
+
+### Example structure
+
+```toml
+[global]
+listen_host = "127.0.0.1"
+listen_port = 8084
+router_model_name = "ai-router-model"
+default_route = "remote"
+local_service = "llama-local.service"
+health_check_timeout = 3.0
+
+[global.paths]
+ai_models = "~/.local/share/ai-models"
+lms_cache = ""
+lms_cache_extra = []
+
+[global.integrations]
+update_zed = true
+write_env = true
+write_status_icon = true
+notify = true
+
+# Useful powers of two for token configuration:
+# 2**15 = 32768
+# 2**16 = 65536
+# 2**17 = 131072
+# 2**18 = 262144
+
+[[routes]]
+name = "local"
+kind = "local"
+description = "Local llama.cpp route"
+tags = ["local"]
+model = "Qwen3.5-35B-A3B"
+max_tokens = 32768
+max_output_tokens = 8192
+max_completion_tokens = 16384
+local_model_file = ""
+local_model_alias = "local"
+url = "http://127.0.0.1:8083/v1"
+api_key = "local"
+
+[[routes]]
+name = "remote"
+kind = "remote"
+description = "Remote self-hosted route"
+tags = ["remote"]
+model = "remote-model"
+max_tokens = 131072
+max_output_tokens = 16384
+max_completion_tokens = 32768
+url = "https://your-remote.example.com/v1"
+api_key = "env:SOAIRO_REMOTE_API_KEY"
+health_url = "https://your-remote.example.com/health"
+```
+
+### Important config fields
+
+| Field | Meaning |
 |---|---|
-| `LISTEN_PORT` | Router listen port (default `8084`) |
-| `ROUTER_MODEL_NAME` | Model name exposed by router `/v1/models` and used by Zed integration |
-| `ZED_MAX_TOKENS_ONLINE` | Zed `max_tokens` in online mode (default `131072`) |
-| `ZED_MAX_OUTPUT_TOKENS_ONLINE` | Zed `max_output_tokens` in online mode (default `16384`) |
-| `ZED_MAX_COMPLETION_TOKENS_ONLINE` | Zed `max_completion_tokens` in online mode (default `32768`) |
-| `ZED_MAX_TOKENS_OFFLINE` | Zed `max_tokens` in offline mode (default `32768`) |
-| `ZED_MAX_OUTPUT_TOKENS_OFFLINE` | Zed `max_output_tokens` in offline mode (default `8192`) |
-| `ZED_MAX_COMPLETION_TOKENS_OFFLINE` | Zed `max_completion_tokens` in offline mode (default `16384`) |
-| `REMOTE_URL` | Remote OpenAI-compatible endpoint |
-| `REMOTE_MODEL` | Remote model name |
-| `REMOTE_API_KEY` | Remote API key |
-| `HEALTH_URL` | Health endpoint used for connectivity state |
-| `HEALTH_CHECK_TIMEOUT` | Health check timeout in seconds (default `3.0`) |
-| `HEALTH_CHECK_DEBOUNCE` | Consecutive health checks required to switch modes (default `2`) |
-| `LOCAL_URL` | Local llama-server endpoint (default `http://localhost:8083/v1`) |
-| `LOCAL_MODEL` | Local model name |
-| `LOCAL_API_KEY` | Local API key (often `"local"`) |
-| `LOCAL_SERVICE` | Local systemd service name (`llama-local.service`) |
-| `LMS_CACHE` | Source model cache path |
-| `AI_MODELS` | Flattened symlink destination path |
+| `listen_host` | Local bind host for the router |
+| `listen_port` | Local bind port for the router |
+| `router_model_name` | Model name exposed by router `/v1/models` |
+| `default_route` | Route selected if no runtime state exists |
+| `local_service` | User systemd service name for local llama |
+| `ai_models` | Flat symlink destination for local GGUF models |
+| `lms_cache` | If set, only this path is scanned for GGUF files |
+| `lms_cache_extra` | Extra model search paths when `lms_cache` is empty |
+| `update_zed` | Whether to update Zed settings on route switch |
+| `write_env` | Whether to write shell env file |
+| `write_status_icon` | Whether to write starship status icon |
+| `notify` | Whether to send desktop notifications |
+
+Per-route token settings now live directly inside each `[[routes]]` entry instead of global Zed mode sections.
+
+### Route fields
+
+| Field | Meaning |
+|---|---|
+| `name` | Unique route name |
+| `kind` | `local` or `remote` |
+| `description` | Human-readable description |
+| `tags` | Optional aliases like `local` or `remote` |
+| `model` | Model name used by the route |
+| `max_tokens` | Zed/router context size associated with this route |
+| `max_output_tokens` | Zed output token limit associated with this route |
+| `max_completion_tokens` | Zed completion token limit associated with this route |
+| `url` | OpenAI-compatible backend URL |
+| `api_key` | API key or `env:VAR_NAME` |
+| `health_url` | Optional health endpoint for remote routes |
+| `local_model_file` | Optional explicit GGUF file path for local routes |
+| `local_model_alias` | Alias passed to local llama server |
 
 ---
 
-## Optional Integrations
+## Route Selection
 
-## 1) Zed integration
+SOAIRO supports selection by:
 
-`ai-router.py` updates:
+- numeric index
+- route name
+- route tag
+- `local`
+- `remote`
+
+### Examples
+
+```bash
+soairo 0
+soairo 1
+soairo local
+soairo remote
+soairo office
+```
+
+### What happens on selection
+
+When you select a route, SOAIRO:
+
+1. writes the selected route into runtime state
+2. updates shell env
+3. updates starship status icon
+4. updates Zed token limits
+5. if local:
+   - resolves the local model file
+   - writes local runtime files
+   - restarts `llama-local.service`
+6. restarts `soairo.service` if active
+
+### Starship status icon
+
+SOAIRO now writes a compact route indicator to:
+
+- `~/.local/share/soairo/status_icon`
+
+The format is:
+
+- `🧠0`
+- `🧠1`
+- `🧠2`
+
+This shows the selected route index.
+
+---
+
+## Model Sync
+
+SOAIRO creates flat symlinks for local GGUF models in:
+
+- `~/.local/share/ai-models`
+
+### Search behavior
+
+If `lms_cache` is set in config, SOAIRO scans **only** that path.
+
+If `lms_cache` is empty, SOAIRO scans these defaults:
+
+- `~/.cache/lm-studio/models`
+- `~/.cache/lm-studio/hub/models`
+- `~/.lmstudio/models`
+- `~/.lmstudio/hub/models`
+
+If `lms_cache_extra` is provided, those paths are also scanned.
+
+### Notes
+
+- Some LM Studio directories contain metadata only.
+- SOAIRO only links actual `*.gguf` files.
+- If no GGUF files are found, SOAIRO reports that explicitly.
+
+---
+
+## Integrations
+
+### 1) Shell env sync
+
+SOAIRO writes:
+
+- `~/.local/share/soairo/env.sh`
+
+with exports like:
+
+```bash
+export AI_CONTEXT_MODE="online"
+export AI_MAX_TOKENS="131072"
+export OPENAI_BASE_URL="http://localhost:8084/v1"
+export OPENAI_API_KEY="local"
+```
+
+You can source it in your shell startup:
+
+```bash
+[ -f "$HOME/.local/share/soairo/env.sh" ] && . "$HOME/.local/share/soairo/env.sh"
+```
+
+### 2) Zed integration
+
+SOAIRO updates:
 
 - `~/.config/zed/settings.json`
 
-It searches OpenAI-compatible provider entries and updates model named:
-
-- `ai-router-model`
-
-Fields updated on mode switch (configurable via `ZED_MAX_*` in `~/.config/ai-router/config.py`):
+It looks for the configured router model name (usually `ai-router-model`) and updates:
 
 - `max_tokens`
 - `max_output_tokens`
 - `max_completion_tokens`
 
-Default values:
-- online: `max_tokens=131072`, `max_output_tokens=16384`, `max_completion_tokens=32768`
-- offline: `max_tokens=32768`, `max_output_tokens=8192`, `max_completion_tokens=16384`
+using the values configured on the currently selected `[[routes]]` entry.
 
-If Zed settings or model entry are missing, router logs info and continues.
+Zed parsing is tolerant of trailing commas.
 
-## 2) Shell sync
+### 3) Starship integration
 
-On mode changes, router writes:
+SOAIRO writes:
 
-- `~/.local/share/ai-router/env.sh`
-
-with exports:
-
-- `AI_CONTEXT_MODE`
-- `AI_MAX_TOKENS`
-- `OPENAI_BASE_URL`
-
-You can source it in your shell startup:
-
-```bash
-[ -f "$HOME/.local/share/ai-router/env.sh" ] && . "$HOME/.local/share/ai-router/env.sh"
-```
-
-## 3) Starship sync
-
-Router writes one emoji to:
-
-- `~/.local/share/ai-router/status_icon`
-
-Values:
-- online: `🧠🌐`
-- offline: `🧠💻`
+- `~/.local/share/soairo/status_icon`
 
 Suggested Starship module:
 
 ```toml
-[custom.ai_router_mode]
-command = "cat ~/.local/share/ai-router/status_icon 2>/dev/null || true"
-when = "test -f ~/.local/share/ai-router/status_icon"
+[custom.soairo_mode]
+command = "cat ~/.local/share/soairo/status_icon 2>/dev/null || true"
+when = "test -f ~/.local/share/soairo/status_icon"
 format = "[$output ](bold green)"
 ```
 
-Then include `custom.ai_router_mode` in your prompt format/order.
+Then include `custom.soairo_mode` in your prompt format/order.
 
-## 4) abc helper
+### 4) abc shell integration
 
-Installer can print helper instructions and shell integration hints with `--with-abc`.
+SOAIRO includes a helper script:
 
-Recommended install command:
+- `setup-abc-shell`
+
+It is intended to:
+
+1. install/update `abc` and the OpenAI provider via `uv`
+2. run `abc_setup` interactively
+3. ask you to accept the default setup prompts
+4. add SOAIRO-related exports to `~/.bashrc`
+5. update `~/.config/abc/config` so abc uses the local SOAIRO router
+
+The shell exports added are:
 
 ```bash
-uv tool install --force "git+https://github.com/alestic/abc.git" --with "git+https://github.com/alestic/abc.git#subdirectory=abc_provider_openai"
+# local ai (for example for abc ai shell) - from soairo
+export OPENAI_BASE_URL="http://localhost:8084/v1"
+export OPENAI_API_KEY="local"
 ```
 
-`env.sh` exposes `OPENAI_BASE_URL` so abc/OpenAI-compatible tooling can use the local router endpoint.
+The abc config is adjusted to use:
+
+```ini
+[default]
+provider = openai
+model = ai-router-model
+api_key = local
+```
+
+This keeps abc pointed at the currently selected SOAIRO route through the local router endpoint.
 
 ---
 
-## Running & Service Management
+## Installation
 
-### Check status
+### Requirements
+
+- Linux with `systemd --user`
+- Python 3.11+
+- `llama-server` installed at `/usr/bin/llama-server`
+- optional:
+  - `notify-send`
+  - Zed
+  - Starship
+  - `uv` for abc shell integration
+
+### Install
+
+From the repository root:
 
 ```bash
-systemctl --user status ai-router.service
+chmod +x ./soairo
+./soairo install
 ```
 
-### View logs
+This installs:
+
+- `~/.local/bin/soairo`
+- `~/.local/bin/airo` → symlink to `soairo`
+- `~/.config/soairo/config.toml` (if missing, copied from `config_template.toml`)
+- `~/.config/systemd/user/soairo.service`
+- `~/.config/systemd/user/llama-local.service`
+
+It also:
+
+- syncs local models
+- reloads systemd user units
+- enables and starts `soairo.service`
+
+### Optional abc shell setup
+
+After installation, you can run:
 
 ```bash
-journalctl --user -u ai-router.service -f
-journalctl --user -u llama-local.service -f
+./setup-abc-shell
 ```
 
-### Manual run (debug)
+This helps configure abc to use SOAIRO through the local router endpoint.
+
+### After install
+
+Check status:
 
 ```bash
-python3 ai-router.py
+soairo status
 ```
 
-Endpoint:
+List routes:
 
-- `http://localhost:8084/v1`
+```bash
+soairo list
+```
+
+Switch route:
+
+```bash
+soairo local
+soairo remote
+soairo 0
+soairo 1
+```
 
 ---
 
-## Known Limitations
+## Smoke Test
 
-- Mode switching is health-check driven; unstable links can still cause occasional online/offline transitions.
-- Local endpoint checks may show “connection refused” while online if local service is intentionally stopped.
-- Zed integration is best-effort and depends on finding `ROUTER_MODEL_NAME` in supported settings structures.
-- Notification delivery depends on a working desktop notification stack (`notify-send` + notification daemon).
-- Current documentation and defaults target **single-user** setups.
+A lightweight local smoke test is available at:
 
----
+- `tests/smoke-local.py`
 
-## Security Notes
+It is intended to verify a local route end-to-end by:
 
-- Keep real API keys only in `~/.config/ai-router/config.py` (never commit them).
-- Use restrictive permissions for your config file (recommended: user-readable only).
-- Redact keys/URLs in logs or issue reports before sharing publicly.
-- Treat shell/env integration files as local state, not secret storage.
+1. re-running `soairo models` to refresh local GGUF symlinks
+2. finding a suitable local GGUF model
+3. preferring `Qwen3.5-35B-A3B` when available
+4. ensuring the model is linked into `~/.local/share/ai-models`
+5. selecting the local SOAIRO route
+6. starting/restarting `llama-local.service` and `soairo.service`
+7. waiting for readiness
+8. showing `soairo status`
+9. sending a small local query through the router
+10. stopping services again unless told to keep them running
 
----
-
-## Tester Script
-
-A helper script is provided at `ai-router-test.py` to inspect configuration, routing status, and to send a quick chat request.
-
-Default behavior (no arguments):
-
-- runs all sections (config, status, routing, models)
-- sends a chat request with message `"hello"` (unless overridden by `--chat`)
-
-Examples:
+Example usage:
 
 ```bash
-./ai-router-test.py
-./ai-router-test.py --all
-./ai-router-test.py --status
-./ai-router-test.py --models
-./ai-router-test.py --chat "hello"
-./ai-router-test.py --chat "summarize router status" --raw
+soairo models
+python3 tests/smoke-local.py
+python3 tests/smoke-local.py --keep-running
+python3 tests/smoke-local.py --status-only
+python3 tests/smoke-local.py --model Qwen3.5-35B-A3B
 ```
+
+This is useful after installation, after changing local model configuration, or before publishing changes.
 
 ---
 
 ## Uninstall
 
-Uninstall router files and user services:
+Remove installed files and services:
 
 ```bash
-./install-ai-router uninstall
+soairo uninstall
 ```
 
-Also remove `~/.config/ai-router/config.py`:
+Optional flags may remove config or runtime state depending on implementation.
 
-```bash
-./install-ai-router uninstall --remove-config
-```
-
-Default uninstall behavior keeps config unless `--remove-config` is provided.
+By default, config should be preserved unless explicitly purged.
 
 ---
 
-## Systemd Units
 
-Installed under:
-
-- `~/.config/systemd/user/ai-router.service`
-- `~/.config/systemd/user/llama-local.service`
-
-`ai-router.service` runs:
-
-- `%h/.local/bin/ai-router.py`
-
-`llama-local.service` is managed by router connectivity logic and used for offline local inference.
 
 ---
 
-## Troubleshooting
+## Retired Legacy Files
 
-- **Config missing error**  
-  Ensure `~/.config/ai-router/config.py` exists. Re-run install if needed.
+Older `ai-router`-named entrypoints and compatibility files are now retired.
 
-- **No notifications**  
-  Install `notify-send`/`libnotify`, ensure a user session notification daemon is active.
+If you are looking for previous wrappers or migration artifacts, see:
 
-- **Zed not updating**  
-  Verify `~/.config/zed/settings.json` exists and includes OpenAI-compatible provider model `ai-router-model`.
+- `obsolete/`
+- `obsolete/README.md`
 
-- **Shell vars not visible**  
-  Source `~/.local/share/ai-router/env.sh` from your shell rc file and restart shell.
+Files moved there may be named like:
 
-- **Service won’t start**  
-  Check:
-  - `journalctl --user -u ai-router.service -e`
-  - Python path and permissions on `~/.local/bin/ai-router.py`
-  - correctness of `config.py` values
+- `wrapper-ai-router.py`
+- `wrapper-ai-router-test.py`
+- `wrapper-install-ai-router`
+- `wrapper-ai-router.service`
+- `wrapper-config_template.py`
+
+These are no longer the canonical interface and are kept only to document the migration.
+
+---
+
+## Use Cases
+
+SOAIRO works especially well for:
+
+### Laptop + home lab
+Use a remote self-hosted model when available, but keep a local route ready for on-device work.
+
+### Travel / intermittent connectivity
+Manually switch to a local route before going offline, then switch back to remote later.
+
+### Single-user unified endpoint
+Keep all tools pointed at one local endpoint while changing the actual backend with a single command.
+
+### Editor + shell integration
+Let Zed, shell env, and starship reflect the currently selected route automatically.
+
+---
+
+## Known Limitations
+
+- Current design is focused on **single-user** setups.
+- Local model switching depends on correct GGUF discovery or explicit `local_model_file`.
+- Remote routes are manually selected; automatic online/offline switching is no longer the primary workflow.
+- Zed integration is best-effort and depends on supported settings layouts.
+- Notification delivery depends on a working desktop notification stack.
+- The current implementation assumes `llama-server` is available at `/usr/bin/llama-server`.
+
+---
+
+## Security Notes
+
+- Keep real API keys out of the repository.
+- Prefer `env:VAR_NAME` for remote API keys.
+- Treat `~/.config/soairo/config.toml` as sensitive if it contains secrets.
+- Recommended permissions for config files: user-readable only.
+- Do not commit local runtime state from `~/.local/share/soairo/`.
+
+---
+
+## Contributing
+
+See:
+
+- `CONTRIBUTING.md`
+
+This project currently prioritizes:
+
+- small, understandable code
+- single-user Linux workflows
+- minimal dependencies
+- practical self-hosted routing
 
 ---
 
 ## License
 
-MIT License. See `LICENSE`.
+MIT License. See:
+
+- `LICENSE`

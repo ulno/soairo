@@ -1,0 +1,11 @@
+[Unit]
+Description=Deprecated legacy ai-router.service shim
+Documentation=file:%h/.local/bin/soairo
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo "ai-router.service is retired. Use soairo.service instead." >&2; exit 0'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=default.target

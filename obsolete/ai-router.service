@@ -1,0 +1,12 @@
+[Unit]
+Description=Compatibility shim for legacy ai-router.service
+Documentation=file:%h/.local/bin/soairo
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo "ai-router.service is deprecated. Use soairo.service instead." >&2; systemctl --user restart soairo.service'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=default.target

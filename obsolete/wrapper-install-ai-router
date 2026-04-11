@@ -1,0 +1,31 @@
+#!/bin/sh
+# Deprecated compatibility wrapper for the old install-ai-router entrypoint.
+# Canonical command: soairo install
+
+set -eu
+
+echo "⚠️  install-ai-router is deprecated."
+echo "    Please use: soairo install"
+echo
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+SOAIRO_PATH="$SCRIPT_DIR/soairo"
+
+if [ -x "$SOAIRO_PATH" ]; then
+    echo "Forwarding to: $SOAIRO_PATH install $*"
+    exec "$SOAIRO_PATH" install "$@"
+fi
+
+if command -v soairo >/dev/null 2>&1; then
+    echo "Forwarding to: soairo install $*"
+    exec soairo install "$@"
+fi
+
+echo "❌ Could not find the SOAIRO executable."
+echo "   Expected one of:"
+echo "   - $SOAIRO_PATH"
+echo "   - soairo in your PATH"
+echo
+echo "Please run SOAIRO directly once it is available:"
+echo "  soairo install"
+exit 1

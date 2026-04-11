@@ -1,0 +1,16 @@
+#!/bin/sh
+# Compatibility wrapper for legacy installer name.
+# Delegates to the unified SOAIRO CLI.
+
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+SOAIRO_PATH="$SCRIPT_DIR/soairo"
+
+if [ ! -x "$SOAIRO_PATH" ]; then
+    echo "❌ soairo executable not found at: $SOAIRO_PATH" >&2
+    echo "Make sure the repository contains the unified 'soairo' script." >&2
+    exit 1
+fi
+
+exec "$SOAIRO_PATH" install "$@"

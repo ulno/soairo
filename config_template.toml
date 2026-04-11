@@ -1,0 +1,64 @@
+# SOAIRO — Sovereign AI Router
+# Pronounced "soh-eye-roh"
+#
+# Single-user config for local/remote model routing.
+# Select routes with:
+#   soairo 0
+#   soairo 1
+#   soairo local
+#   soairo remote
+
+[global]
+listen_host = "127.0.0.1"
+listen_port = 8084
+router_model_name = "ai-router-model"
+default_route = "remote"
+local_service = "llama-local.service"
+health_check_timeout = 3.0
+
+[global.paths]
+ai_models = "~/.local/share/ai-models"
+# If set, only this path is scanned for GGUF files.
+lms_cache = ""
+# Used only when lms_cache is empty.
+lms_cache_extra = []
+
+[global.integrations]
+update_zed = true
+write_env = true
+write_status_icon = true
+notify = true
+
+# Useful powers of two for token configuration:
+# 2**15 = 32768
+# 2**16 = 65536
+# 2**17 = 131072
+# 2**18 = 262144
+
+[[routes]]
+name = "local"
+kind = "local"
+description = "Local llama.cpp route"
+tags = ["local"]
+model = "Qwen3.5-35B-A3B"
+max_tokens = 32768
+max_output_tokens = 8192
+max_completion_tokens = 16384
+# Either set local_model_file explicitly, or let SOAIRO resolve from ai_models.
+local_model_file = ""
+local_model_alias = "local"
+url = "http://127.0.0.1:8083/v1"
+api_key = "local"
+
+[[routes]]
+name = "remote"
+kind = "remote"
+description = "Remote self-hosted route"
+tags = ["remote"]
+model = "remote-model"
+max_tokens = 131072
+max_output_tokens = 16384
+max_completion_tokens = 32768
+url = "https://your-remote.example.com/v1"
+api_key = "env:SOAIRO_REMOTE_API_KEY"
+health_url = "https://your-remote.example.com/health"
