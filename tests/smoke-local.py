@@ -212,7 +212,7 @@ def select_local_route(soairo: str) -> None:
 
 def run_test_query(timeout: float) -> str:
     payload = {
-        "model": "ai-router-model",
+        "model": "soairo-model",
         "messages": [
             {"role": "system", "content": "You MUST respond with exactly: OK"},
             {"role": "user", "content": "Say OK"},

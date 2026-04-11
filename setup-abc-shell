@@ -9,7 +9,7 @@
 # 4) Updates ~/.config/abc/config to:
 #    [default]
 #    provider = openai
-#    model = ai-router-model
+#    model = soairo-model
 #    api_key = local
 #
 # Notes:
@@ -69,7 +69,7 @@ replace_or_append_default_config() {
 
 [default]
 provider = openai
-model = ai-router-model
+model = soairo-model
 api_key = local
 EOF
 }

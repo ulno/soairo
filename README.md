@@ -202,7 +202,7 @@ Typical top-level sections:
 [global]
 listen_host = "127.0.0.1"
 listen_port = 8084
-router_model_name = "ai-router-model"
+router_model_name = "soairo-model"
 default_route = "remote"
 local_service = "llama-local.service"
 health_check_timeout = 3.0
@@ -401,7 +401,7 @@ SOAIRO updates:
 
 - `~/.config/zed/settings.json`
 
-It looks for the configured router model name (usually `ai-router-model`) and updates:
+It looks for the configured router model name (usually `soairo-model`) and updates:
 
 - `max_tokens`
 - `max_output_tokens`
@@ -459,7 +459,7 @@ The abc config is adjusted to use:
 ```ini
 [default]
 provider = openai
-model = ai-router-model
+model = soairo-model
 api_key = local
 ```
 

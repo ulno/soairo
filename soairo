@@ -638,7 +638,7 @@ def update_zed_config(cfg: dict[str, Any], route: Route) -> None:
         return
     assert data is not None
 
-    router_model_name = str(get_global(cfg, "router_model_name", "ai-router-model"))
+    router_model_name = str(get_global(cfg, "router_model_name", "soairo-model"))
     limits = get_zed_limits_for_route(route)
     changed = False
 
@@ -890,7 +890,7 @@ def show_status(cfg: dict[str, Any]) -> None:
     listen_host = str(get_global(cfg, "listen_host", "127.0.0.1"))
     listen_port = int(get_global(cfg, "listen_port", 8084))
     timeout = float(get_global(cfg, "health_check_timeout", 3.0))
-    router_model_name = str(get_global(cfg, "router_model_name", "ai-router-model"))
+    router_model_name = str(get_global(cfg, "router_model_name", "soairo-model"))
 
     print(f"{APP_NAME} {VERSION} — status")
     print(f"Pronunciation: {APP_PRONUNCIATION}")
@@ -949,7 +949,7 @@ def show_status(cfg: dict[str, Any]) -> None:
 
 
 def router_models_response(cfg: dict[str, Any]) -> bytes:
-    router_model_name = str(get_global(cfg, "router_model_name", "ai-router-model"))
+    router_model_name = str(get_global(cfg, "router_model_name", "soairo-model"))
     payload = {"data": [{"id": router_model_name, "object": "model"}]}
     return json.dumps(payload).encode("utf-8")
 
@@ -1143,13 +1143,20 @@ def install_self() -> None:
     cwd_candidate = Path.cwd() / "soairo"
     if cwd_candidate.is_file():
         try:
-            if cwd_candidate.resolve() != src:
+            cwd_resolved = cwd_candidate.resolve()
+            if cwd_resolved != src:
                 print(
                     f"Detected a different local repo copy at {cwd_candidate}."
                 )
                 answer = input("Install that local copy instead? [y/N]: ").strip().lower()
                 if answer in {"y", "yes"}:
-                    install_source = cwd_candidate.resolve()
+                    install_source = cwd_resolved
+            elif src == INSTALLED_SCRIPT_PATH.resolve():
+                print(
+                    f"Detected install invoked from the installed copy while a local repo copy exists at {cwd_candidate}."
+                )
+                print("Re-executing the local repo copy so the latest install logic is used...")
+                os.execv(str(cwd_resolved), [str(cwd_resolved), "install"])
         except Exception:
             pass
 

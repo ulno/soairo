@@ -11,7 +11,7 @@
 [global]
 listen_host = "127.0.0.1"
 listen_port = 8084
-router_model_name = "ai-router-model"
+router_model_name = "soairo-model"
 default_route = "remote"
 local_service = "llama-local.service"
 health_check_timeout = 3.0
